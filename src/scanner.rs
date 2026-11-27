@@ -40,7 +40,10 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
@@ -91,7 +94,7 @@ pub fn select_trending_pairs(tickers: &[TickerSummary], cfg: &ScannerConfig) -> 
         .map(|t| (t, t.price_change_pct.abs() * t.quote_volume_usdt))
         .collect();
 
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
 
     ranked
         .into_iter()
@@ -144,8 +147,10 @@ pub fn merge_universe(
 
 pub struct BinanceScanner {
     pub testnet: bool,
-    spot_ws: Arc<Mutex<Option<spot_ws::WebsocketApi>>>,
-    futures_ws: Arc<Mutex<Option<futures_ws::WebsocketApi>>>,
+    spot_ws: Arc<Mutex<Option<(u64, spot_ws::WebsocketApi)>>>,
+    spot_ws_gen: Arc<AtomicU64>,
+    futures_ws: Arc<Mutex<Option<(u64, futures_ws::WebsocketApi)>>>,
+    futures_ws_gen: Arc<AtomicU64>,
     cached_filters: Arc<Mutex<HashMap<(String, MarketKind), SymbolFilter>>>,
 }
 
@@ -154,30 +159,51 @@ impl BinanceScanner {
         Ok(Self {
             testnet,
             spot_ws: Arc::new(Mutex::new(None)),
+            spot_ws_gen: Arc::new(AtomicU64::new(0)),
             futures_ws: Arc::new(Mutex::new(None)),
+            futures_ws_gen: Arc::new(AtomicU64::new(0)),
             cached_filters: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    async fn clear_spot_ws_if_transport(&self, msg: &str) {
+    async fn clear_spot_ws_if_transport(&self, expected_gen: u64, msg: &str) {
         if crate::execution::is_transport_error(msg) {
-            *self.spot_ws.lock().await = None;
-        }
-    }
-
-    async fn clear_futures_ws_if_transport(&self, msg: &str) {
-        if crate::execution::is_transport_error(msg) {
-            *self.futures_ws.lock().await = None;
-        }
-    }
-
-    async fn get_spot_ws(&self) -> Result<spot_ws::WebsocketApi> {
-        let mut guard = self.spot_ws.lock().await;
-        if let Some(conn) = guard.as_ref() {
-            if conn.is_connected().await {
-                return Ok(conn.clone());
+            let removed = {
+                let mut guard = self.spot_ws.lock().await;
+                match guard.as_ref() {
+                    Some((g, _)) if *g == expected_gen => guard.take().map(|(_, c)| c),
+                    _ => None,
+                }
+            };
+            if let Some(old) = removed {
+                let _ = old.disconnect().await;
             }
         }
+    }
+
+    async fn clear_futures_ws_if_transport(&self, expected_gen: u64, msg: &str) {
+        if crate::execution::is_transport_error(msg) {
+            let removed = {
+                let mut guard = self.futures_ws.lock().await;
+                match guard.as_ref() {
+                    Some((g, _)) if *g == expected_gen => guard.take().map(|(_, c)| c),
+                    _ => None,
+                }
+            };
+            if let Some(old) = removed {
+                let _ = old.disconnect().await;
+            }
+        }
+    }
+
+    async fn get_spot_ws_with_gen(&self) -> Result<(u64, spot_ws::WebsocketApi)> {
+        let mut guard = self.spot_ws.lock().await;
+        if let Some((gen_id, conn)) = guard.as_ref()
+            && conn.is_connected().await
+        {
+            return Ok((*gen_id, conn.clone()));
+        }
+        let old = guard.take().map(|(_, c)| c);
         let conf = ConfigurationWebsocketApi::builder().build()?;
         let handle = if self.testnet {
             SpotWsApi::testnet(conf)
@@ -185,17 +211,23 @@ impl BinanceScanner {
             SpotWsApi::production(conf)
         };
         let conn = handle.connect().await?;
-        *guard = Some(conn.clone());
-        Ok(conn)
+        let next_gen = self.spot_ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((next_gen, conn.clone()));
+        drop(guard);
+        if let Some(old_conn) = old {
+            let _ = old_conn.disconnect().await;
+        }
+        Ok((next_gen, conn))
     }
 
-    async fn get_futures_ws(&self) -> Result<futures_ws::WebsocketApi> {
+    async fn get_futures_ws_with_gen(&self) -> Result<(u64, futures_ws::WebsocketApi)> {
         let mut guard = self.futures_ws.lock().await;
-        if let Some(conn) = guard.as_ref() {
-            if conn.is_connected().await {
-                return Ok(conn.clone());
-            }
+        if let Some((gen_id, conn)) = guard.as_ref()
+            && conn.is_connected().await
+        {
+            return Ok((*gen_id, conn.clone()));
         }
+        let old = guard.take().map(|(_, c)| c);
         let conf = ConfigurationWebsocketApi::builder().build()?;
         let handle = if self.testnet {
             DerivativesTradingUsdsFuturesWsApi::testnet(conf)
@@ -203,8 +235,13 @@ impl BinanceScanner {
             DerivativesTradingUsdsFuturesWsApi::production(conf)
         };
         let conn = handle.connect().await?;
-        *guard = Some(conn.clone());
-        Ok(conn)
+        let next_gen = self.futures_ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((next_gen, conn.clone()));
+        drop(guard);
+        if let Some(old_conn) = old {
+            let _ = old_conn.disconnect().await;
+        }
+        Ok((next_gen, conn))
     }
 
     async fn fetch_futures_tickers_ws(&self) -> Result<Vec<TickerSummary>> {
@@ -253,11 +290,12 @@ impl BinanceScanner {
 
         let rest_conf = ConfigurationRestApi::builder().build()?;
         let mut tickers = Vec::new();
-        let mut any_market_ok = false;
+        let mut all_markets_ok = true;
 
         if cfg.scanner.markets.contains(&MarketKind::Spot) {
+            let mut spot_ok = false;
             let mut ws_loaded = false;
-            if let Ok(ws) = self.get_spot_ws().await {
+            if let Ok((ws_gen, ws)) = self.get_spot_ws_with_gen().await {
                 match ws.ticker24hr(spot_ws::Ticker24hrParams::default()).await {
                     Ok(resp) => match resp.data() {
                         Ok(spot_ws::Ticker24hrResponse::Ticker24hrResponse2(body)) => {
@@ -272,12 +310,12 @@ impl BinanceScanner {
                                 }
                             }
                             ws_loaded = true;
-                            any_market_ok = true;
+                            spot_ok = true;
                         }
                         Ok(_) => {}
-                        Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                        Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                     },
-                    Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                    Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                 }
                 if !ws_loaded {
                     warn!("Spot WS ticker24hr failed, falling back to REST");
@@ -302,7 +340,7 @@ impl BinanceScanner {
                                     tickers.push(t);
                                 }
                             }
-                            any_market_ok = true;
+                            spot_ok = true;
                         }
                         Ok(_) => {}
                         Err(err) => warn!(?err, "failed to parse spot 24h tickers"),
@@ -310,15 +348,19 @@ impl BinanceScanner {
                     Err(err) => warn!(?err, "failed to fetch spot 24h tickers"),
                 }
             }
+            if !spot_ok {
+                all_markets_ok = false;
+            }
         }
 
         if cfg.scanner.markets.contains(&MarketKind::Futures) {
+            let mut fut_ok = false;
             let mut ws_loaded = false;
             match self.fetch_futures_tickers_ws().await {
                 Ok(ws_tickers) if !ws_tickers.is_empty() => {
                     tickers.extend(ws_tickers);
                     ws_loaded = true;
-                    any_market_ok = true;
+                    fut_ok = true;
                 }
                 Ok(_) => warn!("Futures WS !ticker@arr returned empty, falling back to REST"),
                 Err(err) => warn!(?err, "Futures WS !ticker@arr failed, falling back to REST"),
@@ -351,7 +393,7 @@ impl BinanceScanner {
                                     tickers.push(t);
                                 }
                             }
-                            any_market_ok = true;
+                            fut_ok = true;
                         }
                         Ok(_) => {}
                         Err(err) => warn!(?err, "failed to parse futures 24h tickers"),
@@ -359,11 +401,14 @@ impl BinanceScanner {
                     Err(err) => warn!(?err, "failed to fetch futures 24h tickers"),
                 }
             }
+            if !fut_ok {
+                all_markets_ok = false;
+            }
         }
 
         finalize_scan_result(
             !cfg.scanner.markets.is_empty(),
-            any_market_ok,
+            all_markets_ok,
             &tickers,
             cfg,
             open_positions,
@@ -434,7 +479,7 @@ impl BinanceScanner {
             .collect();
         if !spot_wanted.is_empty() {
             let mut ws_loaded = false;
-            if let Ok(ws) = self.get_spot_ws().await {
+            if let Ok((ws_gen, ws)) = self.get_spot_ws_with_gen().await {
                 match ws.exchange_info(spot_ws::ExchangeInfoParams::default()).await {
                     Ok(resp) => match resp.data() {
                         Ok(info) => {
@@ -495,9 +540,9 @@ impl BinanceScanner {
                             }
                             ws_loaded = true;
                         }
-                        Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                        Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                     },
-                    Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                    Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                 }
                 if !ws_loaded {
                     warn!("Spot WS exchange_info failed, falling back to REST");
@@ -620,10 +665,10 @@ impl BinanceScanner {
         }
         for entry in universe {
             let key = (entry.symbol.to_uppercase(), entry.market);
-            if !out.contains_key(&key) {
-                if let Some(cached) = cache.get(&key) {
-                    out.insert(key, *cached);
-                }
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(key.clone())
+                && let Some(cached) = cache.get(&key)
+            {
+                e.insert(*cached);
             }
         }
 
@@ -644,7 +689,7 @@ impl BinanceScanner {
 
         match market {
             MarketKind::Spot => {
-                if let Ok(ws) = self.get_spot_ws().await {
+                if let Ok((ws_gen, ws)) = self.get_spot_ws_with_gen().await {
                     let ws_interval = match interval_secs {
                         14400.. => spot_ws::KlinesIntervalEnum::Interval4h,
                         7200..=14399 => spot_ws::KlinesIntervalEnum::Interval2h,
@@ -667,9 +712,9 @@ impl BinanceScanner {
                                         .filter_map(|row| parse_spot_ws_kline(&row))
                                         .collect();
                                 }
-                                Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                                Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                             },
-                            Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                            Err(e) => self.clear_spot_ws_if_transport(ws_gen, &e.to_string()).await,
                         }
                     }
                     warn!(symbol = %sym, "Spot WS klines failed, falling back to REST");
@@ -750,37 +795,35 @@ impl BinanceScanner {
                 if !rest_candles.is_empty() {
                     return rest_candles;
                 }
-                if let Ok(ws) = self.get_futures_ws().await {
-                    if let Ok(params) = futures_ws::SymbolPriceTickerParams::builder()
+                if let Ok((ws_gen, ws)) = self.get_futures_ws_with_gen().await
+                    && let Ok(params) = futures_ws::SymbolPriceTickerParams::builder()
                         .symbol(sym)
                         .build()
-                    {
-                        match ws.symbol_price_ticker(params).await {
-                            Ok(resp) => match resp.data() {
-                                Ok(futures_ws::SymbolPriceTickerResponse::SymbolPriceTickerResponse1(body)) => {
-                                    if let Some(res) = body.result {
-                                        if let Some(price) = res
-                                            .price
-                                            .as_deref()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                        {
-                                            let open_time = align_candle_time(res.time, interval_secs);
-                                            return vec![Candle {
-                                                open_time,
-                                                open: price,
-                                                high: price,
-                                                low: price,
-                                                close: price,
-                                                volume: Decimal::ZERO,
-                                            }];
-                                        }
-                                    }
+                {
+                    match ws.symbol_price_ticker(params).await {
+                        Ok(resp) => match resp.data() {
+                            Ok(futures_ws::SymbolPriceTickerResponse::SymbolPriceTickerResponse1(body)) => {
+                                if let Some(res) = body.result
+                                    && let Some(price) = res
+                                        .price
+                                        .as_deref()
+                                        .and_then(|s| Decimal::from_str(s).ok())
+                                {
+                                    let open_time = align_candle_time(res.time, interval_secs);
+                                    return vec![Candle {
+                                        open_time,
+                                        open: price,
+                                        high: price,
+                                        low: price,
+                                        close: price,
+                                        volume: Decimal::ZERO,
+                                    }];
                                 }
-                                Ok(_) => {}
-                                Err(e) => self.clear_futures_ws_if_transport(&e.to_string()).await,
-                            },
-                            Err(e) => self.clear_futures_ws_if_transport(&e.to_string()).await,
-                        }
+                            }
+                            Ok(_) => {}
+                            Err(e) => self.clear_futures_ws_if_transport(ws_gen, &e.to_string()).await,
+                        },
+                        Err(e) => self.clear_futures_ws_if_transport(ws_gen, &e.to_string()).await,
                     }
                 }
                 Vec::new()
@@ -791,13 +834,13 @@ impl BinanceScanner {
 
 fn finalize_scan_result(
     configured_markets: bool,
-    any_market_ok: bool,
+    all_markets_ok: bool,
     tickers: &[TickerSummary],
     cfg: &BotConfig,
     open_positions: &[PairEntry],
 ) -> Result<Vec<PairEntry>> {
-    if configured_markets && !any_market_ok {
-        anyhow::bail!("all configured scanner market ticker fetches failed");
+    if configured_markets && !all_markets_ok {
+        anyhow::bail!("one or more configured scanner market ticker fetches failed");
     }
     let trending = select_trending_pairs(tickers, &cfg.scanner);
     Ok(merge_universe(&cfg.static_pairs, open_positions, &trending))
@@ -1048,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn test_finalize_scan_result_errors_when_all_market_fetches_fail() {
+    fn test_finalize_scan_result_errors_when_any_market_fetch_fails() {
         let cfg = BotConfig::from_toml_str(
             &std::fs::read_to_string("config.example.toml").unwrap(),
             Some("k".into()),
@@ -1058,7 +1101,14 @@ mod tests {
             true,
         )
         .unwrap();
+        let partial_tickers = vec![TickerSummary {
+            symbol: "SOLUSDT".into(),
+            market: MarketKind::Futures,
+            quote_volume_usdt: dec!(50_000_000),
+            price_change_pct: dec!(5.0),
+        }];
         assert!(finalize_scan_result(true, false, &[], &cfg, &[]).is_err());
-        assert!(finalize_scan_result(true, true, &[], &cfg, &[]).is_ok());
+        assert!(finalize_scan_result(true, false, &partial_tickers, &cfg, &[]).is_err());
+        assert!(finalize_scan_result(true, true, &partial_tickers, &cfg, &[]).is_ok());
     }
 }

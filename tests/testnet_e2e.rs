@@ -86,7 +86,7 @@ async fn test_testnet_signal_pair_discovery() {
         .await
         .expect("build_indexed_instruments");
 
-    let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+    let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
         BotInstrumentData::new(60)
     })
     .build();
@@ -207,7 +207,7 @@ async fn test_testnet_manual_trade_lifecycle() {
     println!("Manual Limit Buy OK: order_id={}, price={limit_price}, qty={limit_qty}", limit_open.id);
 
     let open_orders = client
-        .fetch_open_orders(&[inst.clone()])
+        .fetch_open_orders(std::slice::from_ref(&inst))
         .await
         .expect("fetch_open_orders");
     assert!(
@@ -230,7 +230,7 @@ async fn test_testnet_manual_trade_lifecycle() {
                 AssetNameExchange::new("usdt"),
                 AssetNameExchange::new("btc"),
             ],
-            &[inst.clone()],
+            std::slice::from_ref(&inst),
         )
         .await
         .expect("account_stream");
@@ -367,7 +367,7 @@ async fn test_testnet_futures_ws_lifecycle() {
         .await
         .expect("build_indexed_instruments");
 
-    let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+    let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
         BotInstrumentData::new(60)
     })
     .build();
@@ -407,25 +407,25 @@ async fn test_testnet_futures_ws_lifecycle() {
         let Ok(Some(ev)) = tokio::time::timeout_at(ws_deadline, ws_stream.next()).await else {
             break;
         };
-        if let barter_data::streams::reconnect::Event::Item(m) = ev {
-            if m.instrument == btc_idx {
-                match &m.kind {
-                    barter_data::event::DataKind::OrderBookL1(l1) => {
-                        if let Some(p) = l1.best_bid.as_ref().map(|b| b.price) {
-                            println!("Received live Futures WS L1 for BTCUSDT: {p}");
-                            ws_btc_price = Some(p);
-                            break;
-                        }
+        if let barter_data::streams::reconnect::Event::Item(m) = ev
+            && m.instrument == btc_idx
+        {
+            match &m.kind {
+                barter_data::event::DataKind::OrderBookL1(l1) => {
+                    if let Some(p) = l1.best_bid.as_ref().map(|b| b.price) {
+                        println!("Received live Futures WS L1 for BTCUSDT: {p}");
+                        ws_btc_price = Some(p);
+                        break;
                     }
-                    barter_data::event::DataKind::Trade(t) => {
-                        if let Ok(p) = Decimal::try_from(t.price) {
-                            println!("Received live Futures WS Trade for BTCUSDT: {p}");
-                            ws_btc_price = Some(p);
-                            break;
-                        }
-                    }
-                    _ => {}
                 }
+                barter_data::event::DataKind::Trade(t) => {
+                    if let Ok(p) = Decimal::try_from(t.price) {
+                        println!("Received live Futures WS Trade for BTCUSDT: {p}");
+                        ws_btc_price = Some(p);
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -507,7 +507,7 @@ async fn test_testnet_futures_ws_lifecycle() {
         .parse()
         .expect("numeric Futures order_id");
     let ws_status_res = client.query_order_ws("BTCUSDT", limit_oid).await;
-    let open_orders_res = client.fetch_open_orders(&[inst.clone()]).await;
+    let open_orders_res = client.fetch_open_orders(std::slice::from_ref(&inst)).await;
 
     // Always cancel the Limit Buy order before asserting query results so Testnet stays clean.
     let cancel_req = OrderRequestCancel::new(
@@ -536,7 +536,7 @@ async fn test_testnet_futures_ws_lifecycle() {
 
     // Subscribe Futures WS User Data Stream -> Market Buy -> WS Trade -> Market Sell -> fetch_trades
     let mut acct_stream = client
-        .account_stream(&[AssetNameExchange::new("usdt")], &[inst.clone()])
+        .account_stream(&[AssetNameExchange::new("usdt")], std::slice::from_ref(&inst))
         .await
         .expect("futures account_stream");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;

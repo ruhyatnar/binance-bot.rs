@@ -34,21 +34,20 @@ impl BotRiskManager {
     fn total_equity_usdt(&self, state: &EngineState<DefaultGlobalData, BotInstrumentData>) -> Decimal {
         let mut spot_prices: HashMap<String, Decimal> = HashMap::new();
         for inst in state.instruments.instruments(&InstrumentFilter::None) {
-            if matches!(inst.instrument.kind, InstrumentKind::Spot) {
-                if let Some(mark) = inst
+            if matches!(inst.instrument.kind, InstrumentKind::Spot)
+                && let Some(mark) = inst
                     .data
                     .price()
                     .or_else(|| inst.position.current.as_ref().map(|p| p.price_entry_average))
-                {
-                    let base_name = state
-                        .assets
-                        .asset_index(&inst.instrument.underlying.base)
-                        .asset
-                        .name_internal
-                        .name()
-                        .to_lowercase();
-                    spot_prices.insert(base_name, mark);
-                }
+            {
+                let base_name = state
+                    .assets
+                    .asset_index(&inst.instrument.underlying.base)
+                    .asset
+                    .name_internal
+                    .name()
+                    .to_lowercase();
+                spot_prices.insert(base_name, mark);
             }
         }
 
@@ -152,33 +151,53 @@ impl RiskManager for BotRiskManager {
         let mut resting_sell_notional: HashMap<InstrumentIndex, Decimal> = HashMap::new();
 
         for inst in state.instruments.instruments(&InstrumentFilter::None) {
-            if let Some(pos) = &inst.position.current {
+            let cur_signed = if let Some(pos) = &inst.position.current {
                 let signed = match pos.side {
                     Side::Buy => pos.quantity_abs,
                     Side::Sell => -pos.quantity_abs,
                 };
                 signed_pos.insert(inst.key, signed);
-            }
+                signed
+            } else {
+                Decimal::ZERO
+            };
+            let mut buy_orders: Vec<(Decimal, Decimal)> = Vec::new();
+            let mut sell_orders: Vec<(Decimal, Decimal)> = Vec::new();
             for ord in inst.orders.0.values() {
                 let rem_qty = match &ord.state {
                     ActiveOrderState::Open(open) => open.quantity_remaining(ord.quantity).max(Decimal::ZERO),
                     ActiveOrderState::OpenInFlight(_) => ord.quantity,
-                    ActiveOrderState::CancelInFlight(_) => Decimal::ZERO,
+                    ActiveOrderState::CancelInFlight(cancel) => cancel
+                        .order
+                        .as_ref()
+                        .map(|open| open.quantity_remaining(ord.quantity).max(Decimal::ZERO))
+                        .unwrap_or(ord.quantity),
                 };
                 if rem_qty <= Decimal::ZERO {
                     continue;
                 }
-                let rem_notional = ord.price * rem_qty;
                 match ord.side {
-                    Side::Buy => {
-                        *resting_buy_qty.entry(inst.key).or_default() += rem_qty;
-                        *resting_buy_notional.entry(inst.key).or_default() += rem_notional;
-                    }
-                    Side::Sell => {
-                        *resting_sell_qty.entry(inst.key).or_default() += rem_qty;
-                        *resting_sell_notional.entry(inst.key).or_default() += rem_notional;
-                    }
+                    Side::Buy => buy_orders.push((ord.price, rem_qty)),
+                    Side::Sell => sell_orders.push((ord.price, rem_qty)),
                 }
+            }
+            buy_orders.sort_by_key(|a| a.0);
+            sell_orders.sort_by_key(|a| a.0);
+
+            let mut rem_short_offset = (-cur_signed).max(Decimal::ZERO);
+            for (price, rem_qty) in buy_orders {
+                *resting_buy_qty.entry(inst.key).or_default() += rem_qty;
+                let offset = rem_qty.min(rem_short_offset);
+                rem_short_offset -= offset;
+                *resting_buy_notional.entry(inst.key).or_default() += price * (rem_qty - offset);
+            }
+
+            let mut rem_long_offset = cur_signed.max(Decimal::ZERO);
+            for (price, rem_qty) in sell_orders {
+                *resting_sell_qty.entry(inst.key).or_default() += rem_qty;
+                let offset = rem_qty.min(rem_long_offset);
+                rem_long_offset -= offset;
+                *resting_sell_notional.entry(inst.key).or_default() += price * (rem_qty - offset);
             }
         }
 
@@ -387,7 +406,7 @@ mod tests {
     #[test]
     fn test_rejects_order_exceeding_max_notional() {
         let instruments = sample_instruments();
-        let state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -406,7 +425,7 @@ mod tests {
     #[test]
     fn test_rejects_new_position_when_max_open_positions_reached() {
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -439,7 +458,7 @@ mod tests {
     #[test]
     fn test_allows_cancels_and_position_closing_orders_even_when_limits_hit() {
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -480,7 +499,7 @@ mod tests {
     #[test]
     fn test_enforces_batch_notional_and_uses_quantity_abs_after_partial_close() {
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -534,7 +553,7 @@ mod tests {
         use barter_execution::balance::Balance;
 
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -574,7 +593,7 @@ mod tests {
         use barter_execution::balance::Balance;
 
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -648,7 +667,7 @@ mod tests {
             }),
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -707,7 +726,7 @@ mod tests {
             }),
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -752,7 +771,7 @@ mod tests {
         use barter_execution::order::{Order, OrderKind, TimeInForce, id::OrderId, state::{ActiveOrderState, Open}};
 
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -796,7 +815,7 @@ mod tests {
     #[test]
     fn test_spot_grid_multi_level_tp_sell_batch_approved() {
         let instruments = sample_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -846,7 +865,7 @@ mod tests {
             }),
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -885,5 +904,146 @@ mod tests {
         );
         assert_eq!(acc.into_iter().count(), 0);
         assert_eq!(ref_o.into_iter().count(), 1);
+    }
+
+    #[test]
+    fn test_futures_reducing_tp_order_does_not_overcount_same_side_notional() {
+        use barter_execution::order::{Order, OrderKind, TimeInForce, id::OrderId, state::{ActiveOrderState, Open}};
+        use barter_instrument::instrument::kind::perpetual::PerpetualContract;
+
+        let usdt = Asset::new_from_exchange("usdt");
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceFuturesUsd,
+            InstrumentNameInternal::new("binance_futures_usd_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), usdt.clone()),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Perpetual(PerpetualContract {
+                contract_size: dec!(1),
+                settlement_asset: usdt,
+            }),
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("smart_dca"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1.0),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        let tp_cid = ClientOrderId::random();
+        inst.orders.0.insert(
+            tp_cid.clone(),
+            Order::new(
+                OrderKey::new(ExchangeIndex(0), InstrumentIndex(0), StrategyId::new("smart_dca"), tp_cid),
+                Side::Sell,
+                dec!(105),
+                dec!(1.0), // purely reducing TP sell
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                ActiveOrderState::Open(Open::new(OrderId::new("10"), Utc::now(), dec!(0))),
+            ),
+        );
+
+        let risk = default_risk(); // max_order=100, max_pos=200
+        // Flip Sell 1.0 @ 100 has expanding_qty = 1.0 (notional 100); resting TP Sell 1.0 @ 105 offsets Long 1.0
+        // so projected short notional is 100 <= 200 (not 205) -> APPROVED.
+        let (_, acc, _, ref_o) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(0, Side::Sell, dec!(100), dec!(1.0))],
+        );
+        assert_eq!(acc.into_iter().count(), 1);
+        assert_eq!(ref_o.into_iter().count(), 0);
+    }
+
+    #[test]
+    fn test_risk_counts_cancel_in_flight_orders_until_confirmed() {
+        use barter_execution::order::{
+            Order, OrderKind, TimeInForce,
+            id::OrderId,
+            state::{ActiveOrderState, CancelInFlight, Open},
+        };
+
+        let instruments = sample_instruments();
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("grid"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1.0),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        let sell_cid = ClientOrderId::random();
+        inst.orders.0.insert(
+            sell_cid.clone(),
+            Order::new(
+                OrderKey::new(ExchangeIndex(0), InstrumentIndex(0), StrategyId::new("grid"), sell_cid),
+                Side::Sell,
+                dec!(105),
+                dec!(1.0),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(Open::new(
+                    OrderId::new("10"),
+                    Utc::now(),
+                    dec!(0),
+                )))),
+            ),
+        );
+
+        let risk = default_risk(); // max_order=100, max_pos=200
+        // Spot sell while CancelInFlight sell still locks 1.0 BTC -> must be refused
+        let (_, acc_spot, _, ref_spot) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(0, Side::Sell, dec!(105), dec!(0.5))],
+        );
+        assert_eq!(acc_spot.into_iter().count(), 0);
+        assert_eq!(ref_spot.into_iter().count(), 1);
+
+        // CancelInFlight Buy on flat inst 1 (notional 150) counts toward max_pos=200
+        let buy_cid = ClientOrderId::random();
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(1))
+            .orders
+            .0
+            .insert(
+                buy_cid.clone(),
+                Order::new(
+                    OrderKey::new(ExchangeIndex(0), InstrumentIndex(1), StrategyId::new("grid"), buy_cid),
+                    Side::Buy,
+                    dec!(150),
+                    dec!(1.0),
+                    OrderKind::Limit,
+                    TimeInForce::GoodUntilCancelled { post_only: false },
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(None)),
+                ),
+            );
+        let (_, acc_buy, _, ref_buy) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(1, Side::Buy, dec!(60), dec!(1.0))],
+        );
+        assert_eq!(acc_buy.into_iter().count(), 0);
+        assert_eq!(ref_buy.into_iter().count(), 1);
     }
 }

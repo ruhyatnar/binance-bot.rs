@@ -24,13 +24,18 @@ pub struct Candle {
     pub volume: Decimal,
 }
 
+pub const MAX_CANDLE_HISTORY: usize = 200;
+
+type IndicatorCache = (u64, Vec<(u8, usize, Option<Decimal>)>);
+
 #[derive(Debug)]
 pub struct CandleAggregator {
     interval_secs: u64,
     max_candles: usize,
     candles: VecDeque<Candle>,
+    last_update_time: Option<DateTime<Utc>>,
     version: u64,
-    indicator_cache: std::sync::Mutex<(u64, Vec<(u8, usize, Option<Decimal>)>)>,
+    indicator_cache: std::sync::Mutex<IndicatorCache>,
 }
 
 impl Clone for CandleAggregator {
@@ -40,6 +45,7 @@ impl Clone for CandleAggregator {
             interval_secs: self.interval_secs,
             max_candles: self.max_candles,
             candles: self.candles.clone(),
+            last_update_time: self.last_update_time,
             version: self.version,
             indicator_cache: std::sync::Mutex::new(cached),
         }
@@ -52,6 +58,7 @@ impl CandleAggregator {
             interval_secs: interval_secs.max(1),
             max_candles: max_candles.max(1),
             candles: VecDeque::new(),
+            last_update_time: None,
             version: 0,
             indicator_cache: std::sync::Mutex::new((0, Vec::new())),
         }
@@ -60,6 +67,9 @@ impl CandleAggregator {
     pub fn update(&mut self, ts: DateTime<Utc>, price: Decimal, amount: Decimal) {
         if price <= Decimal::ZERO || amount < Decimal::ZERO {
             return;
+        }
+        if self.last_update_time.is_none_or(|prev| ts >= prev) {
+            self.last_update_time = Some(ts);
         }
         let secs = self.interval_secs as i64;
         let bucket_ts = ts.timestamp() - ts.timestamp().rem_euclid(secs);
@@ -102,16 +112,23 @@ impl CandleAggregator {
     }
 
     pub fn push_candle(&mut self, candle: Candle) {
-        if let Some(last) = self.candles.back() {
-            if candle.open_time <= last.open_time {
-                return;
-            }
+        if let Some(last) = self.candles.back()
+            && candle.open_time <= last.open_time
+        {
+            return;
         }
         if self.candles.len() >= self.max_candles {
             self.candles.pop_front();
         }
+        if self.last_update_time.is_none_or(|prev| candle.open_time >= prev) {
+            self.last_update_time = Some(candle.open_time);
+        }
         self.candles.push_back(candle);
         self.version += 1;
+    }
+
+    pub fn last_update_time(&self) -> Option<DateTime<Utc>> {
+        self.last_update_time
     }
 
     pub fn last_price(&self) -> Option<Decimal> {
@@ -126,10 +143,10 @@ impl CandleAggregator {
     ) -> Option<Decimal> {
         {
             let guard = self.indicator_cache.lock().unwrap();
-            if guard.0 == self.version {
-                if let Some((_, _, val)) = guard.1.iter().find(|(k, p, _)| *k == kind && *p == period) {
-                    return *val;
-                }
+            if guard.0 == self.version
+                && let Some((_, _, val)) = guard.1.iter().find(|(k, p, _)| *k == kind && *p == period)
+            {
+                return *val;
             }
         }
         let val = compute();
@@ -223,7 +240,7 @@ impl BotInstrumentData {
     pub fn new(interval_secs: u64) -> Self {
         Self {
             market: DefaultInstrumentMarketData::default(),
-            candles: CandleAggregator::new(interval_secs, 200),
+            candles: CandleAggregator::new(interval_secs, MAX_CANDLE_HISTORY),
         }
     }
 }
@@ -247,13 +264,13 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>> for BotInst
 
     fn process(&mut self, event: &MarketEvent<InstrumentKey, DataKind>) -> Self::Audit {
         self.market.process(event);
-        if let DataKind::Trade(trade) = &event.kind {
-            if let (Some(price), Some(amount)) = (
+        if let DataKind::Trade(trade) = &event.kind
+            && let (Some(price), Some(amount)) = (
                 Decimal::try_from(trade.price).ok(),
                 Decimal::try_from(trade.amount).ok(),
-            ) {
-                self.candles.update(event.time_exchange, price, amount);
-            }
+            )
+        {
+            self.candles.update(event.time_exchange, price, amount);
         }
     }
 }

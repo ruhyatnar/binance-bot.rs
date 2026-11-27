@@ -136,6 +136,16 @@ impl UniverseSupervisor {
             if !futures_symbols.is_empty() {
                 let fut_cfg = build_futures_execution_config(&config, futures_symbols.clone());
                 let futures_client = BinanceFuturesClient::new(fut_cfg.clone());
+                match futures_client.is_hedge_mode().await {
+                    Ok(true) => anyhow::bail!(
+                        "Binance Futures account is in Hedge Mode (dualSidePosition=true); switch to One-Way Mode before running"
+                    ),
+                    Ok(false) => {}
+                    Err(err) => warn!(
+                        ?err,
+                        "failed to verify Futures One-Way Mode; ensure account is not in Hedge Mode"
+                    ),
+                }
                 let lev_results: Vec<_> = stream::iter(futures_symbols.iter().cloned())
                     .map(|sym| {
                         let fc = futures_client.clone();
@@ -156,7 +166,7 @@ impl UniverseSupervisor {
 
             let execution = exec_builder.build();
             let candle_secs = config.candle_interval_secs;
-            let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
                 BotInstrumentData::new(candle_secs)
             })
             .time_engine_start(LiveClock.time())
@@ -175,11 +185,15 @@ impl UniverseSupervisor {
                     (inst.key, sym, market)
                 })
                 .collect();
+            let warmup_limit = 50usize
+                .max(config.strategies.trend_slow_ema)
+                .max(config.strategies.trend_rsi_period + 1)
+                .min(crate::market_data::MAX_CANDLE_HISTORY) as i32;
             let warmups: Vec<_> = stream::iter(kline_targets)
                 .map(|(idx, sym, market)| {
                     let sc = &scanner;
                     async move {
-                        let candles = sc.fetch_recent_klines(&sym, market, candle_secs, 50).await;
+                        let candles = sc.fetch_recent_klines(&sym, market, candle_secs, warmup_limit).await;
                         (idx, candles)
                     }
                 })
@@ -500,7 +514,7 @@ mod tests {
     #[test]
     fn test_extract_and_restore_carried_positions_remaps_index() {
         let old_insts = make_spot_instruments(&["BTCUSDT", "ETHUSDT"]);
-        let mut old_state = EngineStateBuilder::new(&old_insts, DefaultGlobalData::default(), |_| {
+        let mut old_state = EngineStateBuilder::new(&old_insts, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -525,7 +539,7 @@ mod tests {
 
         // New universe has ETHUSDT at index 0 instead of 1
         let new_insts = make_spot_instruments(&["ETHUSDT"]);
-        let mut new_state = EngineStateBuilder::new(&new_insts, DefaultGlobalData::default(), |_| {
+        let mut new_state = EngineStateBuilder::new(&new_insts, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();

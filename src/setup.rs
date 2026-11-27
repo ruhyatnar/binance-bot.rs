@@ -32,10 +32,10 @@ fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 pub fn generate_ed25519_keypair(priv_path: &Path) -> Result<String> {
-    if let Some(parent) = priv_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = priv_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
 
     let signing_key = SigningKey::generate(&mut OsRng);

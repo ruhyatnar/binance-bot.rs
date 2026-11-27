@@ -37,6 +37,7 @@ pub struct SignalOrder {
     pub quantity: Decimal,
     pub kind: OrderKind,
     pub strategy_id: StrategyId,
+    pub reduce_only: bool,
 }
 
 pub trait BotStrategy: Send + Sync + Debug {
@@ -207,7 +208,10 @@ impl AlgoStrategy for StrategyRouter {
                         instrument.instrument.exchange,
                         instrument.key,
                         sig.strategy_id.clone(),
-                        crate::execution::tagged_client_order_id(&sig.strategy_id),
+                        crate::execution::tagged_client_order_id_for_order(
+                            &sig.strategy_id,
+                            sig.reduce_only,
+                        ),
                     ),
                     barter_execution::order::request::RequestOpen::new(
                         sig.side,
@@ -327,7 +331,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -387,7 +391,7 @@ mod tests {
                 None,
             ),
         ]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -447,7 +451,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -487,5 +491,65 @@ mod tests {
                 .evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_router_tags_close_positions_and_dca_tp_orders_as_reduce_only() {
+        use crate::execution::{is_close_client_order_id, strategy_id_from_cid};
+        use barter_execution::order::id::OrderId;
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+        use barter_instrument::instrument::kind::perpetual::PerpetualContract;
+
+        let universe = vec![PairEntry {
+            symbol: "BTCUSDT".into(),
+            market: MarketKind::Futures,
+            strategies: vec!["smart_dca".into()],
+        }];
+        let mut filters = HashMap::new();
+        filters.insert(("BTCUSDT".into(), MarketKind::Futures), default_filter());
+        let router = StrategyRouter::new(&universe, dec!(50), filters);
+
+        let usdt = Asset::new_from_exchange("usdt");
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceFuturesUsd,
+            InstrumentNameInternal::new("binance_futures_usd_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), usdt.clone()),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Perpetual(PerpetualContract {
+                contract_size: dec!(1),
+                settlement_asset: usdt,
+            }),
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("smart_dca"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        inst.data.candles.update(Utc::now(), dec!(105), dec!(1));
+
+        let (_, opens) = router.generate_algo_orders(&state);
+        let opens: Vec<_> = opens.into_iter().collect();
+        assert_eq!(opens.len(), 1);
+        assert!(is_close_client_order_id(&opens[0].key.cid.0));
+        assert_eq!(strategy_id_from_cid(&opens[0].key.cid.0), StrategyId::new("smart_dca"));
+
+        let (_, close_opens) = router.close_positions_requests(&state, &InstrumentFilter::None);
+        let close_opens: Vec<_> = close_opens.into_iter().collect();
+        assert_eq!(close_opens.len(), 1);
+        assert!(is_close_client_order_id(&close_opens[0].key.cid.0));
+        assert_eq!(strategy_id_from_cid(&close_opens[0].key.cid.0), StrategyId::new("router"));
     }
 }

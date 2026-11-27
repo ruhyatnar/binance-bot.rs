@@ -73,6 +73,7 @@ impl BotStrategy for TrendMomentumStrategy {
                 quantity: qty,
                 kind: barter_execution::order::OrderKind::Market,
                 strategy_id: self.id(),
+                reduce_only: false,
             }];
         }
         if fast_ema < slow_ema && rsi > Decimal::from(25) && pos_side != Some(barter_instrument::Side::Sell) {
@@ -92,6 +93,7 @@ impl BotStrategy for TrendMomentumStrategy {
                 quantity: sell_qty,
                 kind: barter_execution::order::OrderKind::Market,
                 strategy_id: self.id(),
+                reduce_only: is_spot,
             }];
         }
 
@@ -132,7 +134,7 @@ mod tests {
     #[test]
     fn test_trend_momentum_empty_candles_returns_no_orders() {
         let instruments = test_instruments();
-        let state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -144,7 +146,7 @@ mod tests {
     #[test]
     fn test_trend_momentum_bullish_crossover_emits_buy() {
         let instruments = test_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -170,7 +172,7 @@ mod tests {
     #[test]
     fn test_trend_momentum_does_not_short_sell_on_spot_without_position() {
         let instruments = test_instruments();
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();

@@ -14,6 +14,7 @@ struct DcaTrack {
     anchor_price: Decimal,
     steps: usize,
     last_attempt_time: DateTime<Utc>,
+    pending_dca: Option<(Decimal, Decimal)>,
 }
 
 #[derive(Debug)]
@@ -79,6 +80,7 @@ impl BotStrategy for SmartDcaStrategy {
                         quantity: qty,
                         kind: barter_execution::order::OrderKind::Market,
                         strategy_id: self.id(),
+                        reduce_only: false,
                     }]
                 } else {
                     Vec::new()
@@ -93,9 +95,8 @@ impl BotStrategy for SmartDcaStrategy {
                 let now = instrument
                     .data
                     .candles
-                    .candles()
-                    .back()
-                    .map(|c| c.open_time)
+                    .last_update_time()
+                    .or_else(|| instrument.data.candles.candles().back().map(|c| c.open_time))
                     .unwrap_or_else(Utc::now);
                 let mut guard = self.dca_state.lock().unwrap();
                 let track = guard.entry(instrument.key).or_insert(DcaTrack {
@@ -103,14 +104,24 @@ impl BotStrategy for SmartDcaStrategy {
                     anchor_price: entry,
                     steps: 0,
                     last_attempt_time: DateTime::<Utc>::UNIX_EPOCH,
+                    pending_dca: None,
                 });
 
-                if pos.quantity_abs > track.last_pos_qty {
-                    track.steps += 1;
+                let pending_grace = self.cooldown_secs.max(5);
+                if let Some((pre_qty, sig_price)) = track.pending_dca {
+                    if pos.quantity_abs > pre_qty {
+                        track.steps += 1;
+                        track.anchor_price = sig_price;
+                        track.last_pos_qty = pos.quantity_abs;
+                        track.pending_dca = None;
+                    } else if (now - track.last_attempt_time).num_seconds() >= pending_grace {
+                        track.pending_dca = None;
+                    }
+                } else if pos.quantity_abs != track.last_pos_qty {
                     track.last_pos_qty = pos.quantity_abs;
-                    track.anchor_price = price;
-                } else if pos.quantity_abs < track.last_pos_qty {
-                    track.last_pos_qty = pos.quantity_abs;
+                    if track.steps == 0 {
+                        track.anchor_price = entry;
+                    }
                 }
 
                 let tp_price = entry * (Decimal::ONE + self.take_profit_pct);
@@ -121,10 +132,11 @@ impl BotStrategy for SmartDcaStrategy {
                         quantity: pos.quantity_abs,
                         kind: barter_execution::order::OrderKind::Market,
                         strategy_id: self.id(),
+                        reduce_only: true,
                     }];
                 }
 
-                if track.steps >= self.max_steps {
+                if track.pending_dca.is_some() || track.steps >= self.max_steps {
                     return Vec::new();
                 }
                 if (now - track.last_attempt_time).num_seconds() < self.cooldown_secs {
@@ -135,12 +147,14 @@ impl BotStrategy for SmartDcaStrategy {
                     let qty = self.order_notional_usdt / price;
                     if qty > Decimal::ZERO {
                         track.last_attempt_time = now;
+                        track.pending_dca = Some((pos.quantity_abs, price));
                         return vec![SignalOrder {
                             side: barter_instrument::Side::Buy,
                             price,
                             quantity: qty,
                             kind: barter_execution::order::OrderKind::Market,
                             strategy_id: self.id(),
+                            reduce_only: false,
                         }];
                     }
                 }
@@ -180,7 +194,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -211,7 +225,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -274,7 +288,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -315,21 +329,40 @@ mod tests {
             .update(t0 + chrono::Duration::seconds(60), dec!(94), dec!(1));
         assert_eq!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).len(), 1);
 
-        // Simulate fill #1 (+0.5) and fill #2 (+0.5) -> reaches max_steps = 2
-        for (i, fill_ts) in [(2, t0 + chrono::Duration::seconds(65)), (3, t0 + chrono::Duration::seconds(125))] {
+        // Simulate fill #1 (+0.5) -> reaches steps = 1; then emit step #2 after cooldown -> fill #2 (+0.5) -> reaches max_steps = 2
+        {
             let inst_m = state.instruments.instrument_index_mut(&InstrumentIndex(0));
             inst_m.position.update_from_trade(&Trade {
-                id: TradeId::new(format!("t{i}")),
-                order_id: OrderId::new(format!("o{i}")),
+                id: TradeId::new("t2"),
+                order_id: OrderId::new("o2"),
                 instrument: InstrumentIndex(0),
                 strategy: StrategyId::new("smart_dca"),
-                time_exchange: fill_ts,
+                time_exchange: t0 + chrono::Duration::seconds(65),
                 side: Side::Buy,
                 price: dec!(94),
                 quantity: dec!(0.5),
                 fees: AssetFees::quote_fees(dec!(0)),
             });
-            inst_m.data.candles.update(fill_ts, dec!(91), dec!(1));
+            inst_m.data.candles.update(t0 + chrono::Duration::seconds(125), dec!(91), dec!(1));
+            assert_eq!(
+                strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).len(),
+                1
+            );
+        }
+        {
+            let inst_m = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+            inst_m.position.update_from_trade(&Trade {
+                id: TradeId::new("t3"),
+                order_id: OrderId::new("o3"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("smart_dca"),
+                time_exchange: t0 + chrono::Duration::seconds(130),
+                side: Side::Buy,
+                price: dec!(91),
+                quantity: dec!(0.5),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+            inst_m.data.candles.update(t0 + chrono::Duration::seconds(135), dec!(88), dec!(1));
             let _ = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
         }
 
@@ -360,5 +393,152 @@ mod tests {
             .candles
             .update(t0 + chrono::Duration::seconds(320), dec!(80), dec!(1));
         assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
+    }
+
+    #[test]
+    fn test_smart_dca_partial_fills_count_at_most_one_step() {
+        use barter_execution::order::id::OrderId;
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut strat = SmartDcaStrategy::new(dec!(0.02), dec!(0.03), dec!(50));
+        strat.max_steps = 1;
+
+        // Multi-leg initial entry: two partial fills of 0.5 each at 100 -> must NOT consume any DCA step
+        for (i, ts) in [(1, t0), (2, t0 + chrono::Duration::seconds(1))] {
+            let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+            inst.position.update_from_trade(&Trade {
+                id: TradeId::new(format!("init{i}")),
+                order_id: OrderId::new("o_init"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("smart_dca"),
+                time_exchange: ts,
+                side: Side::Buy,
+                price: dec!(100),
+                quantity: dec!(0.5),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+            inst.data.candles.update(ts, dec!(100), dec!(1));
+            let _ = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        }
+
+        // Price dips to 97 -> DCA step 1 still fires (not burned by initial entry partial fills)
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(5), dec!(97), dec!(1));
+        let dca_sig = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(dca_sig.len(), 1);
+        assert!(!dca_sig[0].reduce_only);
+
+        // Two partial fills for that single DCA order -> counts as 1 step total
+        for (i, sec) in [(3, 6), (4, 7)] {
+            let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+            inst.position.update_from_trade(&Trade {
+                id: TradeId::new(format!("dca{i}")),
+                order_id: OrderId::new("o_dca"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("smart_dca"),
+                time_exchange: t0 + chrono::Duration::seconds(sec),
+                side: Side::Buy,
+                price: dec!(97),
+                quantity: dec!(0.25),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+            inst.data.candles.update(t0 + chrono::Duration::seconds(sec), dec!(97), dec!(1));
+            let _ = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        }
+
+        // Now max_steps = 1 is reached -> no more DCA buys
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(100), dec!(85), dec!(1));
+        assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
+
+        // TP rally emits reduce_only = true sell
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(110), dec!(110), dec!(1));
+        let tp = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(tp.len(), 1);
+        assert!(tp[0].reduce_only);
+    }
+
+    #[test]
+    fn test_smart_dca_zero_cooldown_respects_grace_and_4h_candle_uses_last_update_time() {
+        use barter_execution::order::id::OrderId;
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        // 4h candle interval (14400s)
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(14400)
+        })
+        .build();
+        let t0 = DateTime::from_timestamp(1_700_006_400, 0).unwrap();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("smart_dca"),
+            time_exchange: t0,
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        inst.data.candles.update(t0, dec!(97), dec!(1));
+
+        let mut strat = SmartDcaStrategy::new(dec!(0.02), dec!(0.03), dec!(50));
+        strat.cooldown_secs = 0;
+        assert_eq!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).len(), 1);
+
+        // 1s later before fill arrives -> must NOT emit duplicate DCA buy despite cooldown_secs = 0
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(1), dec!(96), dec!(1));
+        assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
+
+        // After 5s grace on same 4h candle -> stale pending_dca clears and retries
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(6), dec!(96), dec!(1));
+        assert_eq!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).len(), 1);
     }
 }

@@ -55,7 +55,11 @@ impl BotStrategy for GridStrategy {
                             open.quantity_remaining(ord.quantity).max(Decimal::ZERO)
                         }
                         ActiveOrderState::OpenInFlight(_) => ord.quantity,
-                        ActiveOrderState::CancelInFlight(_) => Decimal::ZERO,
+                        ActiveOrderState::CancelInFlight(cancel) => cancel
+                            .order
+                            .as_ref()
+                            .map(|open| open.quantity_remaining(ord.quantity).max(Decimal::ZERO))
+                            .unwrap_or(ord.quantity),
                     };
                     active_sell_qty += rem;
                 }
@@ -104,6 +108,7 @@ impl BotStrategy for GridStrategy {
                         quantity: buy_qty,
                         kind: barter_execution::order::OrderKind::Limit,
                         strategy_id: self.id(),
+                        reduce_only: false,
                     });
                     emitted_buys += 1;
                 }
@@ -136,6 +141,7 @@ impl BotStrategy for GridStrategy {
                         quantity: sell_qty,
                         kind: barter_execution::order::OrderKind::Limit,
                         strategy_id: self.id(),
+                        reduce_only: false,
                     });
                     emitted_sells += 1;
                 }
@@ -218,7 +224,7 @@ mod tests {
                 None,
             ),
         ]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -267,7 +273,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -351,7 +357,7 @@ mod tests {
             InstrumentKind::Spot,
             None,
         )]);
-        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
             BotInstrumentData::new(60)
         })
         .build();
@@ -407,5 +413,63 @@ mod tests {
         let sells2: Vec<_> = sigs2.iter().filter(|s| s.side == Side::Sell).collect();
         let new_sell_total: Decimal = sells2.iter().map(|s| s.quantity).sum();
         assert_eq!(new_sell_total, dec!(1.0)); // 1.2 pos - 0.2 remaining open sell
+    }
+
+    #[test]
+    fn test_spot_grid_cancel_in_flight_sell_keeps_reserving_locked_qty() {
+        use barter_execution::order::{
+            Order, OrderKey, OrderKind, TimeInForce,
+            id::{ClientOrderId, OrderId},
+            state::{ActiveOrderState, CancelInFlight, Open},
+        };
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.data.candles.update(Utc::now(), dec!(100), dec!(1));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("grid"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1.0),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        let sell_cid = ClientOrderId::random();
+        inst.orders.0.insert(
+            sell_cid.clone(),
+            Order::new(
+                OrderKey::new(ExchangeIndex(0), InstrumentIndex(0), StrategyId::new("grid"), sell_cid),
+                Side::Sell,
+                dec!(105),
+                dec!(1.0),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(Open::new(
+                    OrderId::new("20"),
+                    Utc::now(),
+                    dec!(0),
+                )))),
+            ),
+        );
+
+        let strat = GridStrategy::new(dec!(0.01), 2, dec!(50));
+        let sigs = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert!(sigs.iter().all(|s| s.side != Side::Sell));
     }
 }

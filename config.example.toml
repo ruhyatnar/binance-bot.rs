@@ -24,5 +24,17 @@ max_order_notional_usdt = "100"
 max_position_notional_usdt = "500"
 max_open_positions = 5
 max_daily_drawdown_pct = "5.0"
+# Futures requires One-Way Mode (Hedge Mode / dualSidePosition=true rejects reduceOnly orders).
 futures_leverage = 3
 futures_isolated = true
+
+[strategies]
+trend_fast_ema = 9
+trend_slow_ema = 21
+trend_rsi_period = 14
+grid_spacing_pct = "0.005"
+grid_levels = 3
+dca_step_pct = "0.02"
+dca_take_profit_pct = "0.03"
+dca_cooldown_secs = 60
+dca_max_steps = 5

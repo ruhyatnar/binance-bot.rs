@@ -11,6 +11,7 @@ pub enum MarketKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PairEntry {
     pub symbol: String,
     pub market: MarketKind,
@@ -18,6 +19,7 @@ pub struct PairEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerConfig {
     pub enabled: bool,
     pub interval_secs: u64,
@@ -29,6 +31,7 @@ pub struct ScannerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskConfig {
     pub max_order_notional_usdt: Decimal,
     pub max_position_notional_usdt: Decimal,
@@ -39,7 +42,7 @@ pub struct RiskConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StrategyParamsConfig {
     pub trend_fast_ema: usize,
     pub trend_slow_ema: usize,
@@ -143,6 +146,22 @@ pub fn parse_testnet_env(raw: Option<&str>) -> Result<bool> {
     }
 }
 
+fn validate_strategy_conflicts(strategies: &[String], has_spot: bool, label: &str) -> Result<()> {
+    let has = |name: &str| strategies.iter().any(|s| s == name);
+    if has("smart_dca") && has("trend_momentum") {
+        anyhow::bail!("{label} combines conflicting strategies 'smart_dca' and 'trend_momentum'");
+    }
+    if has("smart_dca") && has("grid") {
+        anyhow::bail!("{label} combines conflicting strategies 'smart_dca' and 'grid'");
+    }
+    if has_spot && has("grid") && has("trend_momentum") {
+        anyhow::bail!(
+            "{label} combines conflicting strategies 'grid' and 'trend_momentum' on Spot"
+        );
+    }
+    Ok(())
+}
+
 fn validate_key_pair(
     api_key: &Option<String>,
     api_secret: &Option<String>,
@@ -243,16 +262,26 @@ impl BotConfig {
 
         if cfg.strategies.trend_fast_ema == 0
             || cfg.strategies.trend_fast_ema >= cfg.strategies.trend_slow_ema
+            || cfg.strategies.trend_slow_ema > crate::market_data::MAX_CANDLE_HISTORY
             || cfg.strategies.trend_rsi_period < 2
+            || cfg.strategies.trend_rsi_period >= crate::market_data::MAX_CANDLE_HISTORY
             || cfg.strategies.grid_spacing_pct <= Decimal::ZERO
             || cfg.strategies.grid_levels == 0
+            || cfg
+                .strategies
+                .grid_spacing_pct
+                .checked_mul(Decimal::from(cfg.strategies.grid_levels))
+                .is_none_or(|v| v >= Decimal::ONE)
             || cfg.strategies.dca_step_pct <= Decimal::ZERO
+            || cfg.strategies.dca_step_pct >= Decimal::ONE
             || cfg.strategies.dca_take_profit_pct <= Decimal::ZERO
-            || cfg.strategies.dca_cooldown_secs < 0
+            || cfg.strategies.dca_cooldown_secs < 1
             || cfg.strategies.dca_max_steps == 0
         {
             anyhow::bail!(
-                "invalid [strategies] parameters: check EMA periods, RSI >= 2, positive grid/DCA percentages/levels, cooldown >= 0, dca_max_steps >= 1"
+                "invalid [strategies] parameters: check EMA periods (<= {}), RSI in [2, {}), grid spacing*levels < 1, 0 < dca_step_pct < 1, positive TP/levels, dca_cooldown_secs >= 1, dca_max_steps >= 1",
+                crate::market_data::MAX_CANDLE_HISTORY,
+                crate::market_data::MAX_CANDLE_HISTORY,
             );
         }
 
@@ -272,14 +301,11 @@ impl BotConfig {
                     anyhow::bail!("unknown strategy '{s}' in static_pair '{}'", pair.symbol);
                 }
             }
-            if pair.strategies.iter().any(|s| s == "smart_dca")
-                && pair.strategies.iter().any(|s| s == "trend_momentum")
-            {
-                anyhow::bail!(
-                    "static_pair '{}' combines conflicting strategies 'smart_dca' and 'trend_momentum'",
-                    pair.symbol
-                );
-            }
+            validate_strategy_conflicts(
+                &pair.strategies,
+                pair.market == MarketKind::Spot,
+                &format!("static_pair '{}'", pair.symbol),
+            )?;
         }
         if cfg.scanner.enabled && cfg.scanner.dynamic_strategies.is_empty() {
             anyhow::bail!("scanner.dynamic_strategies must not be empty when scanner is enabled");
@@ -289,13 +315,11 @@ impl BotConfig {
                 anyhow::bail!("unknown strategy '{s}' in scanner.dynamic_strategies");
             }
         }
-        if cfg.scanner.dynamic_strategies.iter().any(|s| s == "smart_dca")
-            && cfg.scanner.dynamic_strategies.iter().any(|s| s == "trend_momentum")
-        {
-            anyhow::bail!(
-                "scanner.dynamic_strategies combines conflicting strategies 'smart_dca' and 'trend_momentum'"
-            );
-        }
+        validate_strategy_conflicts(
+            &cfg.scanner.dynamic_strategies,
+            cfg.scanner.markets.contains(&MarketKind::Spot),
+            "scanner.dynamic_strategies",
+        )?;
 
         let uses_spot = cfg.static_pairs.iter().any(|p| p.market == MarketKind::Spot)
             || (cfg.scanner.enabled && cfg.scanner.markets.contains(&MarketKind::Spot));
@@ -558,12 +582,12 @@ futures_isolated = true
 
     #[test]
     fn test_parse_testnet_env_fail_safe() {
-        assert_eq!(parse_testnet_env(None).unwrap(), true);
-        assert_eq!(parse_testnet_env(Some("")).unwrap(), true);
-        assert_eq!(parse_testnet_env(Some("  ")).unwrap(), true);
-        assert_eq!(parse_testnet_env(Some("TRUE")).unwrap(), true);
-        assert_eq!(parse_testnet_env(Some("false")).unwrap(), false);
-        assert_eq!(parse_testnet_env(Some("0")).unwrap(), false);
+        assert!(parse_testnet_env(None).unwrap());
+        assert!(parse_testnet_env(Some("")).unwrap());
+        assert!(parse_testnet_env(Some("  ")).unwrap());
+        assert!(parse_testnet_env(Some("TRUE")).unwrap());
+        assert!(!parse_testnet_env(Some("false")).unwrap());
+        assert!(!parse_testnet_env(Some("0")).unwrap());
         assert!(parse_testnet_env(Some("tru")).is_err());
         assert!(parse_testnet_env(Some("prod")).is_err());
     }
@@ -651,5 +675,51 @@ futures_isolated = true
             BotConfig::from_toml_str(&bad_ema, Some("k".into()), Some("s".into()), None, None, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_rejects_unknown_nested_fields_out_of_range_strategies_and_spot_conflicts() {
+        let parse = |toml_str: &str| {
+            BotConfig::from_toml_str(toml_str, Some("k".into()), Some("s".into()), None, None, true)
+        };
+
+        // Unknown fields on nested tables
+        assert!(parse(&format!("{SAMPLE_TOML}\n[strategies]\ntrend_ema_fast = 5\n")).is_err());
+        assert!(parse(&SAMPLE_TOML.replace("futures_isolated = true", "futures_isolated = true\nextra = 1")).is_err());
+        assert!(parse(&SAMPLE_TOML.replace("enabled = true", "enabled = true\nextra = 1")).is_err());
+        assert!(parse(&SAMPLE_TOML.replace(r#"strategies = ["grid"]"#, "strategies = [\"grid\"]\nextra = 1")).is_err());
+
+        // Indicator / percentage bounds
+        assert!(parse(&format!("{SAMPLE_TOML}\n[strategies]\ntrend_slow_ema = 201\n")).is_err());
+        assert!(parse(&format!("{SAMPLE_TOML}\n[strategies]\ntrend_rsi_period = 200\n")).is_err());
+        assert!(parse(&format!("{SAMPLE_TOML}\n[strategies]\ndca_step_pct = \"1.0\"\n")).is_err());
+        assert!(parse(&format!(
+            "{SAMPLE_TOML}\n[strategies]\ngrid_spacing_pct = \"0.25\"\ngrid_levels = 4\n"
+        ))
+        .is_err());
+        assert!(parse(&format!("{SAMPLE_TOML}\n[strategies]\ndca_cooldown_secs = 0\n")).is_err());
+        assert!(parse(&format!(
+            "{SAMPLE_TOML}\n[strategies]\ngrid_spacing_pct = \"100000000000000000000\"\ngrid_levels = 1000000000\n"
+        ))
+        .is_err());
+
+        // Strategy conflicts
+        assert!(parse(&SAMPLE_TOML.replace(
+            r#"strategies = ["grid"]"#,
+            r#"strategies = ["smart_dca", "grid"]"#
+        ))
+        .is_err());
+
+        // grid + trend_momentum rejected on Spot, allowed on Futures-only
+        assert!(parse(&SAMPLE_TOML.replace(
+            r#"strategies = ["grid"]"#,
+            r#"strategies = ["grid", "trend_momentum"]"#
+        ))
+        .is_err());
+        let futures_only = SAMPLE_TOML
+            .replace(r#"market = "spot""#, r#"market = "futures""#)
+            .replace(r#"strategies = ["grid"]"#, r#"strategies = ["grid", "trend_momentum"]"#)
+            .replace(r#"markets = ["spot", "futures"]"#, r#"markets = ["futures"]"#);
+        assert!(parse(&futures_only).is_ok());
     }
 }
