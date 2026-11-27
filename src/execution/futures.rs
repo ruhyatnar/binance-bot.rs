@@ -316,7 +316,6 @@ impl ExecutionClient for BinanceFuturesClient {
 
                                     let client_bg = self.clone();
                                     let assets_bg = assets.to_vec();
-                                    let instruments_bg = instruments.to_vec();
                                     tokio::spawn(async move {
                                         let _keep_uds = uds_stream;
                                         let mut keepalive =
@@ -334,12 +333,14 @@ impl ExecutionClient for BinanceFuturesClient {
                                                     }
                                                 }
                                                 _ = reconcile.tick() => {
-                                                    if let Ok(snapshot) = client_bg.account_snapshot(&assets_bg, &instruments_bg).await {
-                                                        if tx.send(AccountEvent::new(
-                                                            Self::EXCHANGE,
-                                                            AccountEventKind::Snapshot(snapshot),
-                                                        )).is_err() {
-                                                            break;
+                                                    if let Ok(balances) = client_bg.fetch_balances(&assets_bg).await {
+                                                        for bal in balances {
+                                                            if tx.send(AccountEvent::new(
+                                                                Self::EXCHANGE,
+                                                                AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                                                            )).is_err() {
+                                                                return;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -677,5 +678,41 @@ impl ExecutionClient for BinanceFuturesClient {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use binance_sdk::derivatives_trading_usds_futures::websocket_streams::OrderTradeUpdateO;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn test_parse_futures_order_trade_update() {
+        let mut upd = OrderTradeUpdate::default();
+        let mut inner = OrderTradeUpdateO::default();
+        inner.x = Some("NEW".into());
+        inner.s = Some("BTCUSDT".into());
+        upd.o = Some(Box::new(inner.clone()));
+        assert!(parse_futures_order_trade_update(&upd).is_none());
+
+        inner.x = Some("TRADE".into());
+        inner.s_uppercase = Some("BUY".into());
+        inner.i = Some(3001);
+        inner.t = Some(4002);
+        inner.l = Some("0.002".into());
+        inner.l_uppercase = Some("61500.0".into());
+        inner.n = Some("0.05".into());
+        inner.t_uppercase = Some(1_700_000_000_000);
+        upd.o = Some(Box::new(inner));
+
+        let trade = parse_futures_order_trade_update(&upd).expect("should parse TRADE");
+        assert_eq!(trade.id, TradeId::new("4002"));
+        assert_eq!(trade.order_id, OrderId::new("3001"));
+        assert_eq!(trade.instrument, InstrumentNameExchange::new("BTCUSDT"));
+        assert_eq!(trade.side, Side::Buy);
+        assert_eq!(trade.price, dec!(61500.0));
+        assert_eq!(trade.quantity, dec!(0.002));
+        assert_eq!(trade.fees.fees, dec!(0.05));
     }
 }

@@ -14,15 +14,19 @@ use barter_instrument::{
     },
 };
 use binance_sdk::{
-    config::{ConfigurationRestApi, ConfigurationWebsocketApi},
+    config::{ConfigurationRestApi, ConfigurationWebsocketApi, ConfigurationWebsocketStreams},
     derivatives_trading_usds_futures::{
-        DerivativesTradingUsdsFuturesRestApi,
+        DerivativesTradingUsdsFuturesRestApi, DerivativesTradingUsdsFuturesWsApi,
+        DerivativesTradingUsdsFuturesWsStreams,
         rest_api::{
             KlineCandlestickDataIntervalEnum, KlineCandlestickDataItemInner,
             KlineCandlestickDataParams, Ticker24hrPriceChangeStatisticsParams,
             Ticker24hrPriceChangeStatisticsResponse,
         },
+        websocket_api as futures_ws,
+        websocket_streams as futures_ws_streams,
     },
+    models::WebsocketStreamsConnectConfig,
     spot::{
         SpotRestApi, SpotWsApi,
         rest_api::{
@@ -32,12 +36,12 @@ use binance_sdk::{
         websocket_api as spot_ws,
     },
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +145,7 @@ pub fn merge_universe(
 pub struct BinanceScanner {
     pub testnet: bool,
     spot_ws: Arc<Mutex<Option<spot_ws::WebsocketApi>>>,
+    futures_ws: Arc<Mutex<Option<futures_ws::WebsocketApi>>>,
 }
 
 impl BinanceScanner {
@@ -148,6 +153,7 @@ impl BinanceScanner {
         Ok(Self {
             testnet,
             spot_ws: Arc::new(Mutex::new(None)),
+            futures_ws: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -167,6 +173,59 @@ impl BinanceScanner {
         let conn = handle.connect().await?;
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    async fn get_futures_ws(&self) -> Result<futures_ws::WebsocketApi> {
+        let mut guard = self.futures_ws.lock().await;
+        if let Some(conn) = guard.as_ref() {
+            if conn.is_connected().await {
+                return Ok(conn.clone());
+            }
+        }
+        let conf = ConfigurationWebsocketApi::builder().build()?;
+        let handle = if self.testnet {
+            DerivativesTradingUsdsFuturesWsApi::testnet(conf)
+        } else {
+            DerivativesTradingUsdsFuturesWsApi::production(conf)
+        };
+        let conn = handle.connect().await?;
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+
+    async fn fetch_futures_tickers_ws(&self) -> Result<Vec<TickerSummary>> {
+        let conf = ConfigurationWebsocketStreams::builder().build()?;
+        let handle = if self.testnet {
+            DerivativesTradingUsdsFuturesWsStreams::testnet(conf)
+        } else {
+            DerivativesTradingUsdsFuturesWsStreams::production(conf)
+        };
+        let client = handle
+            .connect_with_config(WebsocketStreamsConnectConfig {
+                streams: vec!["!ticker@arr".into()],
+                mode: None,
+            })
+            .await?;
+        let stream = client
+            .all_market_tickers_streams(
+                futures_ws_streams::AllMarketTickersStreamsParams::builder()
+                    .id("1".to_string())
+                    .build()?,
+            )
+            .await?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        stream.on_message(move |items| {
+            let parsed = parse_futures_ws_tickers(&items);
+            if !parsed.is_empty() {
+                let _ = tx.send(parsed);
+            }
+        });
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        let _ = client.disconnect().await;
+        match res {
+            Ok(Some(items)) => Ok(items),
+            _ => anyhow::bail!("Futures WS !ticker@arr timed out"),
+        }
     }
 
     pub async fn scan_universe(
@@ -245,44 +304,55 @@ impl BinanceScanner {
         }
 
         if cfg.scanner.markets.contains(&MarketKind::Futures) {
-            let client = if self.testnet {
-                DerivativesTradingUsdsFuturesRestApi::testnet(rest_conf)
-            } else {
-                DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
-            };
-            match client
-                .ticker24hr_price_change_statistics(
-                    Ticker24hrPriceChangeStatisticsParams::default(),
-                )
-                .await
-            {
-                Ok(resp) => match resp.data().await {
-                    Ok(
-                        Ticker24hrPriceChangeStatisticsResponse::Ticker24hrPriceChangeStatisticsResponse2(
-                            items,
-                        ),
-                    ) => {
-                        for item in items {
-                            if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                                (item.symbol, item.quote_volume, item.price_change_percent)
-                            {
-                                if let (Ok(vol), Ok(chg)) =
-                                    (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+            let mut ws_loaded = false;
+            match self.fetch_futures_tickers_ws().await {
+                Ok(ws_tickers) if !ws_tickers.is_empty() => {
+                    tickers.extend(ws_tickers);
+                    ws_loaded = true;
+                }
+                Ok(_) => warn!("Futures WS !ticker@arr returned empty, falling back to REST"),
+                Err(err) => warn!(?err, "Futures WS !ticker@arr failed, falling back to REST"),
+            }
+            if !ws_loaded {
+                let client = if self.testnet {
+                    DerivativesTradingUsdsFuturesRestApi::testnet(rest_conf)
+                } else {
+                    DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
+                };
+                match client
+                    .ticker24hr_price_change_statistics(
+                        Ticker24hrPriceChangeStatisticsParams::default(),
+                    )
+                    .await
+                {
+                    Ok(resp) => match resp.data().await {
+                        Ok(
+                            Ticker24hrPriceChangeStatisticsResponse::Ticker24hrPriceChangeStatisticsResponse2(
+                                items,
+                            ),
+                        ) => {
+                            for item in items {
+                                if let (Some(sym), Some(vol_s), Some(chg_s)) =
+                                    (item.symbol, item.quote_volume, item.price_change_percent)
                                 {
-                                    tickers.push(TickerSummary {
-                                        symbol: sym,
-                                        market: MarketKind::Futures,
-                                        quote_volume_usdt: vol,
-                                        price_change_pct: chg,
-                                    });
+                                    if let (Ok(vol), Ok(chg)) =
+                                        (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+                                    {
+                                        tickers.push(TickerSummary {
+                                            symbol: sym,
+                                            market: MarketKind::Futures,
+                                            quote_volume_usdt: vol,
+                                            price_change_pct: chg,
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(_) => {}
-                    Err(err) => warn!(?err, "failed to parse futures 24h tickers"),
-                },
-                Err(err) => warn!(?err, "failed to fetch futures 24h tickers"),
+                        Ok(_) => {}
+                        Err(err) => warn!(?err, "failed to parse futures 24h tickers"),
+                    },
+                    Err(err) => warn!(?err, "failed to fetch futures 24h tickers"),
+                }
             }
         }
 
@@ -621,13 +691,13 @@ impl BinanceScanner {
                 } else {
                     DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
                 };
-                let Ok(params) = KlineCandlestickDataParams::builder(sym, interval)
+                let Ok(params) = KlineCandlestickDataParams::builder(sym.clone(), interval)
                     .limit(i64::from(limit))
                     .build()
                 else {
                     return Vec::new();
                 };
-                match client.kline_candlestick_data(params).await {
+                let rest_candles = match client.kline_candlestick_data(params).await {
                     Ok(resp) => match resp.data().await {
                         Ok(rows) => rows
                             .into_iter()
@@ -642,10 +712,73 @@ impl BinanceScanner {
                         warn!(?err, "failed to fetch futures klines");
                         Vec::new()
                     }
+                };
+                if !rest_candles.is_empty() {
+                    return rest_candles;
                 }
+                if let Ok(ws) = self.get_futures_ws().await {
+                    if let Ok(params) = futures_ws::SymbolPriceTickerParams::builder()
+                        .symbol(sym)
+                        .build()
+                    {
+                        if let Ok(resp) = ws.symbol_price_ticker(params).await {
+                            if let Ok(futures_ws::SymbolPriceTickerResponse::SymbolPriceTickerResponse1(body)) =
+                                resp.data()
+                            {
+                                if let Some(res) = body.result {
+                                    if let Some(price) = res
+                                        .price
+                                        .as_deref()
+                                        .and_then(|s| Decimal::from_str(s).ok())
+                                    {
+                                        let open_time = res
+                                            .time
+                                            .and_then(DateTime::from_timestamp_millis)
+                                            .unwrap_or_else(Utc::now);
+                                        return vec![Candle {
+                                            open_time,
+                                            open: price,
+                                            high: price,
+                                            low: price,
+                                            close: price,
+                                            volume: Decimal::ZERO,
+                                        }];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Vec::new()
             }
         }
     }
+}
+
+fn parse_futures_ws_tickers(
+    items: &[futures_ws_streams::AllMarketTickersStreamsResponseInner],
+) -> Vec<TickerSummary> {
+    let mut out = Vec::new();
+    for item in items {
+        if item.st.unwrap_or(1) != 1 {
+            continue;
+        }
+        if let (Some(sym), Some(vol_s), Some(chg_s)) = (
+            item.s.as_deref(),
+            item.q.as_deref(),
+            item.p_uppercase.as_deref(),
+        ) {
+            if let (Ok(vol), Ok(chg)) = (Decimal::from_str(vol_s), Decimal::from_str(chg_s)) {
+                out.push(TickerSummary {
+                    symbol: sym.to_string(),
+                    market: MarketKind::Futures,
+                    quote_volume_usdt: vol,
+                    price_change_pct: chg,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn parse_spot_kline(row: &[KlinesItemInner]) -> Option<Candle> {
@@ -826,5 +959,31 @@ mod tests {
         };
         assert_eq!(filter.round_price(dec!(123.456)), dec!(123.46));
         assert_eq!(filter.floor_qty(dec!(1.2349)), dec!(1.234));
+    }
+
+    #[test]
+    fn test_parse_futures_ws_tickers_filters_um_only() {
+        let items = vec![
+            futures_ws_streams::AllMarketTickersStreamsResponseInner {
+                s: Some("BTCUSDT".into()),
+                q: Some("50000000".into()),
+                p_uppercase: Some("3.5".into()),
+                st: Some(1),
+                ..Default::default()
+            },
+            futures_ws_streams::AllMarketTickersStreamsResponseInner {
+                s: Some("BTCUSD_PERP".into()),
+                q: Some("10000000".into()),
+                p_uppercase: Some("2.0".into()),
+                st: Some(2),
+                ..Default::default()
+            },
+        ];
+        let parsed = parse_futures_ws_tickers(&items);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "BTCUSDT");
+        assert_eq!(parsed[0].market, MarketKind::Futures);
+        assert_eq!(parsed[0].quote_volume_usdt, dec!(50000000));
+        assert_eq!(parsed[0].price_change_pct, dec!(3.5));
     }
 }
