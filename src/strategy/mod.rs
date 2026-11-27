@@ -2,7 +2,7 @@ pub mod dca;
 pub mod grid;
 pub mod trend;
 
-use crate::config::{MarketKind, PairEntry};
+use crate::config::{MarketKind, PairEntry, StrategyParamsConfig};
 use crate::market_data::BotInstrumentData;
 use crate::scanner::SymbolFilter;
 use barter::engine::Engine;
@@ -17,7 +17,7 @@ use barter::strategy::close_positions::{
 use barter::strategy::on_disconnect::OnDisconnectStrategy;
 use barter::strategy::on_trading_disabled::OnTradingDisabled;
 use barter_execution::order::OrderKind;
-use barter_execution::order::id::{ClientOrderId, StrategyId};
+use barter_execution::order::id::StrategyId;
 use barter_execution::order::request::{OrderRequestCancel, OrderRequestOpen};
 use barter_instrument::Side;
 use barter_instrument::asset::AssetIndex;
@@ -72,27 +72,46 @@ impl StrategyRouter {
         order_notional_usdt: Decimal,
         symbol_filters: HashMap<(String, MarketKind), SymbolFilter>,
     ) -> Self {
+        Self::with_params(
+            universe,
+            order_notional_usdt,
+            symbol_filters,
+            &StrategyParamsConfig::default(),
+        )
+    }
+
+    pub fn with_params(
+        universe: &[PairEntry],
+        order_notional_usdt: Decimal,
+        symbol_filters: HashMap<(String, MarketKind), SymbolFilter>,
+        params: &StrategyParamsConfig,
+    ) -> Self {
         let mut strategies: HashMap<String, Box<dyn BotStrategy>> = HashMap::new();
         strategies.insert(
             "trend_momentum".into(),
-            Box::new(trend::TrendMomentumStrategy::new(9, 21, 14, order_notional_usdt)),
+            Box::new(trend::TrendMomentumStrategy::new(
+                params.trend_fast_ema,
+                params.trend_slow_ema,
+                params.trend_rsi_period,
+                order_notional_usdt,
+            )),
         );
         strategies.insert(
             "grid".into(),
             Box::new(grid::GridStrategy::new(
-                rust_decimal_macros::dec!(0.005),
-                3,
+                params.grid_spacing_pct,
+                params.grid_levels,
                 order_notional_usdt,
             )),
         );
-        strategies.insert(
-            "smart_dca".into(),
-            Box::new(dca::SmartDcaStrategy::new(
-                rust_decimal_macros::dec!(0.02),
-                rust_decimal_macros::dec!(0.03),
-                order_notional_usdt,
-            )),
+        let mut dca = dca::SmartDcaStrategy::new(
+            params.dca_step_pct,
+            params.dca_take_profit_pct,
+            order_notional_usdt,
         );
+        dca.cooldown_secs = params.dca_cooldown_secs;
+        dca.max_steps = params.dca_max_steps;
+        strategies.insert("smart_dca".into(), Box::new(dca));
 
         let mut pair_assignments = HashMap::new();
         for entry in universe {
@@ -187,8 +206,8 @@ impl AlgoStrategy for StrategyRouter {
                     barter_execution::order::OrderKey::new(
                         instrument.instrument.exchange,
                         instrument.key,
-                        sig.strategy_id,
-                        ClientOrderId::random(),
+                        sig.strategy_id.clone(),
+                        crate::execution::tagged_client_order_id(&sig.strategy_id),
                     ),
                     barter_execution::order::request::RequestOpen::new(
                         sig.side,
@@ -223,7 +242,7 @@ impl ClosePositionsStrategy for StrategyRouter {
     {
         let (cancels, raw_opens) =
             close_open_positions_with_market_orders(&self.id, state, filter, |_| {
-                ClientOrderId::random()
+                crate::execution::tagged_client_order_id(&self.id)
             });
         let opens: Vec<_> = raw_opens
             .into_iter()

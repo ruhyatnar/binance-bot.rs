@@ -12,6 +12,7 @@ barter-instrument = { path = "vendors/barter-rs/barter-instrument" }
 barter-integration = { path = "vendors/barter-rs/barter-integration" }
 
 binance-sdk = { path = "vendors/binance-connector-rust", default-features = false, features = [
+    # binance-sdk requires openssl-tls for Ed25519/RSA private key signing (rustls-tls omits it).
     "openssl-tls",
     "spot",
     "derivatives_trading_usds_futures",

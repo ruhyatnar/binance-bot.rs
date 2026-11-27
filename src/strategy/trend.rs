@@ -119,8 +119,8 @@ mod tests {
 
     fn test_instruments() -> IndexedInstruments {
         IndexedInstruments::new([Instrument::new(
-            ExchangeId::BinanceFuturesUsd,
-            InstrumentNameInternal::new("binance_futures_usd_btc_usdt"),
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
             InstrumentNameExchange::new("BTCUSDT"),
             Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
             InstrumentQuoteAsset::UnderlyingQuote,

@@ -253,6 +253,7 @@ impl BinanceScanner {
 
         let rest_conf = ConfigurationRestApi::builder().build()?;
         let mut tickers = Vec::new();
+        let mut any_market_ok = false;
 
         if cfg.scanner.markets.contains(&MarketKind::Spot) {
             let mut ws_loaded = false;
@@ -271,6 +272,7 @@ impl BinanceScanner {
                                 }
                             }
                             ws_loaded = true;
+                            any_market_ok = true;
                         }
                         Ok(_) => {}
                         Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
@@ -300,6 +302,7 @@ impl BinanceScanner {
                                     tickers.push(t);
                                 }
                             }
+                            any_market_ok = true;
                         }
                         Ok(_) => {}
                         Err(err) => warn!(?err, "failed to parse spot 24h tickers"),
@@ -315,6 +318,7 @@ impl BinanceScanner {
                 Ok(ws_tickers) if !ws_tickers.is_empty() => {
                     tickers.extend(ws_tickers);
                     ws_loaded = true;
+                    any_market_ok = true;
                 }
                 Ok(_) => warn!("Futures WS !ticker@arr returned empty, falling back to REST"),
                 Err(err) => warn!(?err, "Futures WS !ticker@arr failed, falling back to REST"),
@@ -347,6 +351,7 @@ impl BinanceScanner {
                                     tickers.push(t);
                                 }
                             }
+                            any_market_ok = true;
                         }
                         Ok(_) => {}
                         Err(err) => warn!(?err, "failed to parse futures 24h tickers"),
@@ -356,8 +361,13 @@ impl BinanceScanner {
             }
         }
 
-        let trending = select_trending_pairs(&tickers, &cfg.scanner);
-        Ok(merge_universe(&cfg.static_pairs, open_positions, &trending))
+        finalize_scan_result(
+            !cfg.scanner.markets.is_empty(),
+            any_market_ok,
+            &tickers,
+            cfg,
+            open_positions,
+        )
     }
 
     pub async fn build_indexed_instruments(
@@ -779,6 +789,20 @@ impl BinanceScanner {
     }
 }
 
+fn finalize_scan_result(
+    configured_markets: bool,
+    any_market_ok: bool,
+    tickers: &[TickerSummary],
+    cfg: &BotConfig,
+    open_positions: &[PairEntry],
+) -> Result<Vec<PairEntry>> {
+    if configured_markets && !any_market_ok {
+        anyhow::bail!("all configured scanner market ticker fetches failed");
+    }
+    let trending = select_trending_pairs(tickers, &cfg.scanner);
+    Ok(merge_universe(&cfg.static_pairs, open_positions, &trending))
+}
+
 pub fn align_candle_time(ts_ms: Option<i64>, interval_secs: u64) -> DateTime<Utc> {
     let ts = ts_ms
         .and_then(DateTime::from_timestamp_millis)
@@ -1021,5 +1045,20 @@ mod tests {
         let aligned = align_candle_time(Some(1_700_000_015_432), 60);
         assert_eq!(aligned.timestamp() % 60, 0);
         assert!(aligned.timestamp() <= 1_700_000_015);
+    }
+
+    #[test]
+    fn test_finalize_scan_result_errors_when_all_market_fetches_fail() {
+        let cfg = BotConfig::from_toml_str(
+            &std::fs::read_to_string("config.example.toml").unwrap(),
+            Some("k".into()),
+            Some("s".into()),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(finalize_scan_result(true, false, &[], &cfg, &[]).is_err());
+        assert!(finalize_scan_result(true, true, &[], &cfg, &[]).is_ok());
     }
 }

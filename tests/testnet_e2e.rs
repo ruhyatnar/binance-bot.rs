@@ -69,6 +69,7 @@ async fn test_testnet_signal_pair_discovery() {
             futures_isolated: true,
         },
         candle_interval_secs: 60,
+        strategies: Default::default(),
     };
 
     let scanner = BinanceScanner::new(true).expect("scanner init");
@@ -349,6 +350,7 @@ async fn test_testnet_futures_ws_lifecycle() {
             futures_isolated: true,
         },
         candle_interval_secs: 60,
+        strategies: Default::default(),
     };
 
     let scanner = BinanceScanner::new(true).expect("scanner init");

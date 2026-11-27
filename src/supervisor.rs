@@ -193,45 +193,54 @@ impl UniverseSupervisor {
                 }
             }
             restore_carried_positions(&mut state, &carried_positions);
-            if let Some(fc) = futures_client_opt.as_ref() {
-                if let Ok(live_fut_positions) = fc.fetch_positions_ws().await {
-                    for (sym, side, qty, entry_price) in live_fut_positions {
-                        if carried_positions.contains_key(&(sym.clone(), MarketKind::Futures))
-                            || entry_price <= rust_decimal::Decimal::ZERO
-                        {
-                            continue;
-                        }
-                        if let Some(inst) = state
-                            .instruments
-                            .instruments_mut(&InstrumentFilter::None)
-                            .find(|i| {
-                                matches!(i.instrument.kind, InstrumentKind::Perpetual(_))
-                                    && i.instrument.name_exchange.name().eq_ignore_ascii_case(&sym)
-                            })
-                        {
-                            let idx = inst.key;
-                            inst.position.current = Some(Position::from(&Trade {
-                                id: TradeId::new("sync"),
-                                order_id: OrderId::new("sync"),
-                                instrument: idx,
-                                strategy: StrategyId::new("sync"),
-                                time_exchange: Utc::now(),
-                                side,
-                                price: entry_price,
-                                quantity: qty,
-                                fees: AssetFees::quote_fees(dec!(0)),
-                            }));
+            if let Some(fc) = futures_client_opt.take() {
+                match fc.fetch_positions_ws().await {
+                    Ok(live_fut_positions) => {
+                        for (sym, side, qty, entry_price) in live_fut_positions {
+                            if carried_positions.contains_key(&(sym.clone(), MarketKind::Futures))
+                                || entry_price <= rust_decimal::Decimal::ZERO
+                            {
+                                continue;
+                            }
+                            if let Some(inst) = state
+                                .instruments
+                                .instruments_mut(&InstrumentFilter::None)
+                                .find(|i| {
+                                    matches!(i.instrument.kind, InstrumentKind::Perpetual(_))
+                                        && i.instrument.name_exchange.name().eq_ignore_ascii_case(&sym)
+                                })
+                            {
+                                let idx = inst.key;
+                                inst.position.current = Some(Position::from(&Trade {
+                                    id: TradeId::new("sync"),
+                                    order_id: OrderId::new("sync"),
+                                    instrument: idx,
+                                    strategy: StrategyId::new("sync"),
+                                    time_exchange: Utc::now(),
+                                    side,
+                                    price: entry_price,
+                                    quantity: qty,
+                                    fees: AssetFees::quote_fees(dec!(0)),
+                                }));
+                            }
                         }
                     }
+                    Err(err) => {
+                        warn!(?err, "failed to fetch initial futures positions via WS");
+                    }
                 }
+                fc.disconnect_ws().await;
             }
 
-            let strategy = StrategyRouter::new(
+            let strategy = StrategyRouter::with_params(
                 &universe,
                 config.risk.max_order_notional_usdt,
                 symbol_filters,
+                &config.strategies,
             );
             let live_open_positions = strategy.live_open_positions();
+            *live_open_positions.lock().unwrap() =
+                extract_carried_positions(&state).into_keys().collect();
             let engine = Engine::new(
                 LiveClock,
                 state,
@@ -291,6 +300,7 @@ impl UniverseSupervisor {
                 }
             };
 
+            system.trading_state(TradingState::Disabled);
             match &action {
                 LoopAction::Shutdown => {
                     system.cancel_orders(InstrumentFilter::None);
@@ -463,6 +473,7 @@ mod tests {
                 futures_isolated: true,
             },
             candle_interval_secs: 60,
+            strategies: Default::default(),
         };
         let fut = build_futures_execution_config(&cfg, vec!["BTCUSDT".into()]);
         assert_eq!(fut.api_key, "fut-hmac-key");

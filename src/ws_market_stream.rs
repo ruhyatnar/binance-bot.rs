@@ -59,7 +59,7 @@ fn build_trade_event(
 ) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
     let price: f64 = price?.parse().ok()?;
     let amount: f64 = amount?.parse().ok()?;
-    if price <= 0.0 || amount < 0.0 {
+    if !price.is_finite() || price <= 0.0 || !amount.is_finite() || amount < 0.0 {
         return None;
     }
     let time_exchange = ts_ms
@@ -400,7 +400,7 @@ pub async fn init_binance_ws_market_stream(
                             }
                             Err(err) => {
                                 warn!(?err, backoff_secs = spot_backoff, "Spot WS market stream reconnect failed");
-                                spot_next_retry = Some(now + std::time::Duration::from_secs(spot_backoff));
+                                spot_next_retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(spot_backoff));
                                 spot_backoff = next_backoff_secs(spot_backoff);
                             }
                         }
@@ -425,7 +425,7 @@ pub async fn init_binance_ws_market_stream(
                             }
                             Err(err) => {
                                 warn!(?err, backoff_secs = futures_backoff, "Futures WS market stream reconnect failed");
-                                futures_next_retry = Some(now + std::time::Duration::from_secs(futures_backoff));
+                                futures_next_retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(futures_backoff));
                                 futures_backoff = next_backoff_secs(futures_backoff);
                             }
                         }
@@ -478,6 +478,12 @@ mod tests {
                 }
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+
+        for bad in ["NaN", "inf", "-inf"] {
+            let mut bad_msg = msg.clone();
+            bad_msg.p = Some(bad.into());
+            assert!(spot_agg_trade_to_event(idx, &bad_msg).is_none());
         }
     }
 

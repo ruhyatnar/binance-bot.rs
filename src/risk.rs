@@ -190,35 +190,30 @@ impl RiskManager for BotRiskManager {
             let inst_state = state.instruments.instrument_index(&open.key.instrument);
             let is_spot = matches!(inst_state.instrument.kind, InstrumentKind::Spot);
             let cur_signed = signed_pos.get(&open.key.instrument).copied().unwrap_or_default();
+            let cur_buy_open = resting_buy_qty.get(&open.key.instrument).copied().unwrap_or_default();
             let cur_sell_open = resting_sell_qty.get(&open.key.instrument).copied().unwrap_or_default();
 
-            if is_spot && open.state.side == Side::Sell {
-                let available_long = (cur_signed - cur_sell_open).max(Decimal::ZERO);
-                if open.state.quantity > available_long {
-                    let qty = open.state.quantity;
-                    refused_opens.push(RiskRefused::new(
-                        open,
-                        format!(
-                            "spot sell quantity {qty} exceeds available long {available_long}"
-                        ),
-                    ));
-                    continue;
-                }
-            }
-
-            let reducing_qty = match open.state.side {
-                Side::Sell if cur_signed > Decimal::ZERO => open.state.quantity.min(cur_signed),
-                Side::Buy if cur_signed < Decimal::ZERO => open.state.quantity.min(cur_signed.abs()),
+            let avail_reduce = match open.state.side {
+                Side::Sell if cur_signed > Decimal::ZERO => (cur_signed - cur_sell_open).max(Decimal::ZERO),
+                Side::Buy if cur_signed < Decimal::ZERO => (cur_signed.abs() - cur_buy_open).max(Decimal::ZERO),
                 _ => Decimal::ZERO,
             };
+
+            if is_spot && open.state.side == Side::Sell && open.state.quantity > avail_reduce {
+                let qty = open.state.quantity;
+                refused_opens.push(RiskRefused::new(
+                    open,
+                    format!(
+                        "spot sell quantity {qty} exceeds available long {avail_reduce}"
+                    ),
+                ));
+                continue;
+            }
+
+            let reducing_qty = open.state.quantity.min(avail_reduce);
             let expanding_qty = open.state.quantity - reducing_qty;
 
             if expanding_qty <= Decimal::ZERO {
-                let next_signed = match open.state.side {
-                    Side::Sell => cur_signed - reducing_qty,
-                    Side::Buy => cur_signed + reducing_qty,
-                };
-                signed_pos.insert(open.key.instrument, next_signed);
                 if open.state.side == Side::Sell {
                     *resting_sell_qty.entry(open.key.instrument).or_default() += reducing_qty;
                 } else {
@@ -299,16 +294,13 @@ impl RiskManager for BotRiskManager {
                 pending_new_positions.insert(open.key.instrument);
             }
 
-            if reducing_qty > Decimal::ZERO {
-                signed_pos.insert(open.key.instrument, Decimal::ZERO);
-            }
             match open.state.side {
                 Side::Buy => {
-                    *resting_buy_qty.entry(open.key.instrument).or_default() += expanding_qty;
+                    *resting_buy_qty.entry(open.key.instrument).or_default() += open.state.quantity;
                     *resting_buy_notional.entry(open.key.instrument).or_default() += effective_notional;
                 }
                 Side::Sell => {
-                    *resting_sell_qty.entry(open.key.instrument).or_default() += expanding_qty;
+                    *resting_sell_qty.entry(open.key.instrument).or_default() += open.state.quantity;
                     *resting_sell_notional.entry(open.key.instrument).or_default() += effective_notional;
                 }
             }
@@ -799,5 +791,99 @@ mod tests {
         let (_, acc_short, _, ref_short) = risk.check(&state, std::iter::empty(), [make_open(1, Side::Sell, dec!(50), dec!(1))]);
         assert_eq!(acc_short.into_iter().count(), 0);
         assert_eq!(ref_short.into_iter().count(), 1);
+    }
+
+    #[test]
+    fn test_spot_grid_multi_level_tp_sell_batch_approved() {
+        let instruments = sample_instruments();
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .position
+            .update_from_trade(&Trade {
+                id: TradeId::new("t1"),
+                order_id: barter_execution::order::id::OrderId::new("o1"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("grid"),
+                time_exchange: Utc::now(),
+                side: Side::Buy,
+                price: dec!(100),
+                quantity: dec!(1.0),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+
+        let risk = default_risk();
+        let batch = [
+            make_open(0, Side::Sell, dec!(101), dec!(0.333)),
+            make_open(0, Side::Sell, dec!(102), dec!(0.333)),
+            make_open(0, Side::Sell, dec!(103), dec!(0.334)),
+            make_open(0, Side::Sell, dec!(104), dec!(0.01)), // exceeds 1.0 -> refused
+        ];
+        let (_, acc, _, ref_o) = risk.check(&state, std::iter::empty(), batch);
+        assert_eq!(acc.into_iter().count(), 3);
+        assert_eq!(ref_o.into_iter().count(), 1);
+    }
+
+    #[test]
+    fn test_futures_resting_opposite_order_prevents_unbounded_reducing_bypass() {
+        use barter_execution::order::{Order, OrderKind, TimeInForce, id::OrderId, state::{ActiveOrderState, Open}};
+        use barter_instrument::instrument::kind::perpetual::PerpetualContract;
+
+        let usdt = Asset::new_from_exchange("usdt");
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceFuturesUsd,
+            InstrumentNameInternal::new("binance_futures_usd_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), usdt.clone()),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Perpetual(PerpetualContract {
+                contract_size: dec!(1),
+                settlement_asset: usdt,
+            }),
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("grid"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(150),
+            quantity: dec!(1.0),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        let rest_cid = ClientOrderId::random();
+        inst.orders.0.insert(
+            rest_cid.clone(),
+            Order::new(
+                OrderKey::new(ExchangeIndex(0), InstrumentIndex(0), StrategyId::new("grid"), rest_cid),
+                Side::Sell,
+                dec!(155),
+                dec!(1.0), // already covers full 1.0 long
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                ActiveOrderState::Open(Open::new(OrderId::new("10"), Utc::now(), dec!(0))),
+            ),
+        );
+
+        let risk = default_risk(); // max_order=100
+        // Another Sell 1.0 @ 150 has expanding_qty = 1.0 -> notional 150 > max_order 100 -> must be refused
+        let (_, acc, _, ref_o) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(0, Side::Sell, dec!(150), dec!(1.0))],
+        );
+        assert_eq!(acc.into_iter().count(), 0);
+        assert_eq!(ref_o.into_iter().count(), 1);
     }
 }

@@ -50,7 +50,14 @@ impl BotStrategy for GridStrategy {
                 Side::Buy => active_buy_prices.push(ord.price),
                 Side::Sell => {
                     active_sell_prices.push(ord.price);
-                    active_sell_qty += ord.quantity;
+                    let rem = match &ord.state {
+                        ActiveOrderState::Open(open) => {
+                            open.quantity_remaining(ord.quantity).max(Decimal::ZERO)
+                        }
+                        ActiveOrderState::OpenInFlight(_) => ord.quantity,
+                        ActiveOrderState::CancelInFlight(_) => Decimal::ZERO,
+                    };
+                    active_sell_qty += rem;
                 }
             }
         }
@@ -59,11 +66,10 @@ impl BotStrategy for GridStrategy {
             instrument.instrument.kind,
             barter_instrument::instrument::kind::InstrumentKind::Spot
         );
-        let missing_sells = self.levels.saturating_sub(active_sell_prices.len());
-        let spot_sell_qty = if is_spot && missing_sells > 0 {
+        let mut remaining_spot_sell = if is_spot {
             match &instrument.position.current {
                 Some(pos) if pos.side == Side::Buy && pos.quantity_abs > active_sell_qty => {
-                    (pos.quantity_abs - active_sell_qty) / Decimal::from(missing_sells)
+                    pos.quantity_abs - active_sell_qty
                 }
                 _ => Decimal::ZERO,
             }
@@ -107,7 +113,19 @@ impl BotStrategy for GridStrategy {
                 && !has_order_near(&active_sell_prices, sell_price)
             {
                 let sell_qty = if is_spot {
-                    spot_sell_qty
+                    if remaining_spot_sell <= Decimal::ZERO {
+                        Decimal::ZERO
+                    } else {
+                        let slots_left = self.levels - active_sell_prices.len() - emitted_sells;
+                        let target_slice = self.order_notional_usdt / sell_price;
+                        let equal_share = remaining_spot_sell / Decimal::from(slots_left.max(1));
+                        let mut qty = equal_share.max(target_slice).min(remaining_spot_sell);
+                        if remaining_spot_sell - qty < target_slice {
+                            qty = remaining_spot_sell;
+                        }
+                        remaining_spot_sell -= qty;
+                        qty
+                    }
                 } else {
                     self.order_notional_usdt / sell_price
                 };
@@ -263,7 +281,7 @@ mod tests {
             time_exchange: Utc::now(),
             side: Side::Buy,
             price: dec!(0.00001000),
-            quantity: dec!(1000000),
+            quantity: dec!(10000000),
             fees: AssetFees::quote_fees(dec!(0)),
         });
         // Add an existing lower Buy order AND an unrelated strategy order AND a stale far-away grid order
@@ -317,5 +335,77 @@ mod tests {
         let cancels = strat.cancel_orders(state.instruments.instrument_index(&InstrumentIndex(0)));
         assert_eq!(cancels.len(), 1);
         assert_eq!(cancels[0].key.cid, stale_cid);
+    }
+
+    #[test]
+    fn test_spot_grid_avoids_sub_min_notional_splits_and_counts_remaining_sell_qty() {
+        use barter_execution::order::{Order, OrderKey, OrderKind, TimeInForce, id::{ClientOrderId, OrderId}, state::{ActiveOrderState, Open}};
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.data.candles.update(Utc::now(), dec!(100), dec!(1));
+        // Single 50-USDT fill (0.5 @ 100) with order_notional=50 and levels=3:
+        // Must emit 1 full TP sell of 0.5 instead of 3 fragments of ~16.67 USDT.
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("grid"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(0.5),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+
+        let strat = GridStrategy::new(dec!(0.01), 3, dec!(50));
+        let sigs = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        let sells: Vec<_> = sigs.iter().filter(|s| s.side == Side::Sell).collect();
+        assert_eq!(sells.len(), 1);
+        assert_eq!(sells[0].quantity, dec!(0.5));
+
+        // Now add a partially-filled Sell order (orig=0.5, filled=0.3 -> remaining=0.2) and grow pos to 1.2
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t2"),
+            order_id: OrderId::new("o2"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("grid"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(0.7),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        let sell_cid = ClientOrderId::random();
+        inst.orders.0.insert(
+            sell_cid.clone(),
+            Order::new(
+                OrderKey::new(ExchangeIndex(0), InstrumentIndex(0), StrategyId::new("grid"), sell_cid),
+                Side::Sell,
+                dec!(101),
+                dec!(0.5),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                ActiveOrderState::Open(Open::new(OrderId::new("20"), Utc::now(), dec!(0.3))),
+            ),
+        );
+        let sigs2 = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        let sells2: Vec<_> = sigs2.iter().filter(|s| s.side == Side::Sell).collect();
+        let new_sell_total: Decimal = sells2.iter().map(|s| s.quantity).sum();
+        assert_eq!(new_sell_total, dec!(1.0)); // 1.2 pos - 0.2 remaining open sell
     }
 }

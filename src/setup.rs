@@ -21,8 +21,8 @@ fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(content)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     {

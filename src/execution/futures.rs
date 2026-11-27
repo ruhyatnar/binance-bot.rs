@@ -1,8 +1,9 @@
 use crate::execution::{
-    BinanceExecutionConfig, TerminalOrderTracker, build_account_snapshot, build_rest_config,
-    build_ws_api_config, cancel_error, cancel_ok, classify_open_response, classify_order_error,
-    clone_order_key, diff_disappeared_orders, is_transport_error, parse_dec, parse_open_order,
-    parse_order_snapshot, parse_trade_row, resolve_cancel_id, spawn_account_poller,
+    BinanceExecutionConfig, SeenTradeTracker, TerminalOrderTracker, build_account_snapshot,
+    build_rest_config, build_ws_api_config, cancel_error, cancel_ok, classify_open_response,
+    classify_order_error, clone_order_key, diff_disappeared_orders, is_close_client_order_id,
+    is_transport_error, parse_dec, parse_open_order, parse_order_snapshot, parse_trade_row,
+    resolve_cancel_id, spawn_account_poller,
 };
 use anyhow::Result;
 use barter_execution::{
@@ -16,7 +17,7 @@ use barter_execution::{
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
         state::{Open, OrderState},
     },
-    trade::{Trade, TradeId},
+    trade::Trade,
 };
 use barter_instrument::{
     Side,
@@ -33,13 +34,14 @@ use binance_sdk::{
         rest_api::{
             AccountTradeListParams, CancelOrderParams, ChangeInitialLeverageParams,
             ChangeMarginTypeMarginTypeEnum, ChangeMarginTypeParams, CurrentAllOpenOrdersParams,
-            FuturesAccountBalanceV2Params, NewOrderParams, NewOrderSideEnum, NewOrderTimeInForceEnum,
-            NewOrderTypeEnum, RestApi,
+            FuturesAccountBalanceV2Params, NewOrderParams, NewOrderReduceOnlyEnum,
+            NewOrderSideEnum, NewOrderTimeInForceEnum, NewOrderTypeEnum, RestApi,
         },
         websocket_api::{
             CancelOrderParams as WsCancelOrderParams,
             FuturesAccountBalanceV2Params as WsFuturesAccountBalanceV2Params,
             KeepaliveUserDataStreamParams, NewOrderParams as WsNewOrderParams,
+            NewOrderReduceOnlyEnum as WsNewOrderReduceOnlyEnum,
             NewOrderSideEnum as WsNewOrderSideEnum,
             NewOrderTimeInForceEnum as WsNewOrderTimeInForceEnum,
             NewOrderTypeEnum as WsNewOrderTypeEnum,
@@ -55,7 +57,10 @@ use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -65,7 +70,8 @@ use tracing::{debug, info, warn};
 pub struct BinanceFuturesClient {
     config: BinanceExecutionConfig,
     rest: RestApi,
-    ws: Arc<Mutex<Option<WebsocketApi>>>,
+    ws: Arc<Mutex<Option<(u64, WebsocketApi)>>>,
+    ws_gen: Arc<AtomicU64>,
     terminal_cids: Arc<TerminalOrderTracker>,
 }
 
@@ -89,11 +95,12 @@ impl BinanceFuturesClient {
 
     async fn get_ws(&self) -> Result<WebsocketApi> {
         let mut guard = self.ws.lock().await;
-        if let Some(conn) = guard.as_ref() {
+        if let Some((_, conn)) = guard.as_ref() {
             if conn.is_connected().await {
                 return Ok(conn.clone());
             }
         }
+        let old = guard.take().map(|(_, c)| c);
         let conf = build_ws_api_config(&self.config);
         let handle = if self.config.testnet {
             DerivativesTradingUsdsFuturesWsApi::testnet(conf)
@@ -101,8 +108,20 @@ impl BinanceFuturesClient {
             DerivativesTradingUsdsFuturesWsApi::production(conf)
         };
         let conn = handle.connect().await?;
-        *guard = Some(conn.clone());
+        let next_gen = self.ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((next_gen, conn.clone()));
+        drop(guard);
+        if let Some(old_conn) = old {
+            let _ = old_conn.disconnect().await;
+        }
         Ok(conn)
+    }
+
+    pub async fn disconnect_ws(&self) {
+        let removed = self.ws.lock().await.take().map(|(_, c)| c);
+        if let Some(old) = removed {
+            let _ = old.disconnect().await;
+        }
     }
 
     pub async fn configure_instrument_leverage(&self, symbol: &str) -> Result<()> {
@@ -185,7 +204,10 @@ impl BinanceFuturesClient {
 
     async fn clear_ws_if_transport(&self, err_msg: &str) {
         if is_transport_error(err_msg) {
-            *self.ws.lock().await = None;
+            let removed = self.ws.lock().await.take().map(|(_, c)| c);
+            if let Some(old) = removed {
+                let _ = old.disconnect().await;
+            }
         }
     }
 
@@ -215,7 +237,7 @@ impl BinanceFuturesClient {
         &self,
         wanted_assets: &[String],
         tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
-        uds_seen: &Arc<std::sync::Mutex<(DateTime<Utc>, HashSet<TradeId>)>>,
+        uds_seen: &Arc<SeenTradeTracker>,
     ) -> Result<(FuturesWsStreams, Box<dyn std::any::Any + Send>)> {
         let ws = self.get_ws().await?;
         let resp = match ws
@@ -254,13 +276,7 @@ impl BinanceFuturesClient {
         uds_stream.on_message(move |event| match event {
             UserDataStreamEventsResponse::OrderTradeUpdate(upd) => {
                 if let Some(trade) = parse_futures_order_trade_update(&upd) {
-                    {
-                        let mut guard = seen_bg.lock().unwrap();
-                        if trade.time_exchange > guard.0 {
-                            guard.0 = trade.time_exchange;
-                        }
-                        guard.1.insert(trade.id.clone());
-                    }
+                    let _ = seen_bg.record(trade.time_exchange, trade.id.clone());
                     let _ = tx_msg.send(AccountEvent::new(
                         Self::EXCHANGE,
                         AccountEventKind::Trade(trade),
@@ -390,6 +406,7 @@ impl ExecutionClient for BinanceFuturesClient {
             config,
             rest,
             ws: Arc::new(Mutex::new(None)),
+            ws_gen: Arc::new(AtomicU64::new(0)),
             terminal_cids: Arc::new(TerminalOrderTracker::default()),
         }
     }
@@ -416,7 +433,7 @@ impl ExecutionClient for BinanceFuturesClient {
     ) -> Result<Self::AccountStream, UnindexedClientError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let wanted_assets: Vec<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
-        let uds_seen = Arc::new(std::sync::Mutex::new((Utc::now(), HashSet::new())));
+        let uds_seen = Arc::new(SeenTradeTracker::new(Utc::now()));
 
         if let Ok((ws_streams, keep_uds)) = self.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
             info!(
@@ -438,7 +455,8 @@ impl ExecutionClient for BinanceFuturesClient {
                 health.tick().await;
                 let mut prev_open: HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> = HashMap::new();
 
-                let resync_after_reconnect = |prev: &mut HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>>| {
+                let resync_after_reconnect = |prev: &mut HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>>,
+                                              outage_since: DateTime<Utc>| {
                     let c = client_bg.clone();
                     let a = assets_bg.clone();
                     let i = instruments_bg.clone();
@@ -447,25 +465,35 @@ impl ExecutionClient for BinanceFuturesClient {
                     let mut prev_snap = prev.clone();
                     async move {
                         if let Ok(balances) = c.fetch_balances(&a).await {
-                            let open_orders = c.fetch_open_orders(&i).await.unwrap_or_default();
-                            for disappeared in diff_disappeared_orders(&prev_snap, &open_orders) {
-                                let _ = tx_r.send(AccountEvent::new(
-                                    Self::EXCHANGE,
-                                    AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
-                                ));
+                            match c.fetch_open_orders(&i).await {
+                                Ok(open_orders) => {
+                                    for disappeared in diff_disappeared_orders(&prev_snap, &open_orders) {
+                                        let _ = tx_r.send(AccountEvent::new(
+                                            Self::EXCHANGE,
+                                            AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                        ));
+                                    }
+                                    prev_snap = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
+                                    let snap = build_account_snapshot(Self::EXCHANGE, balances, &i, open_orders);
+                                    let _ = tx_r.send(AccountEvent::new(
+                                        Self::EXCHANGE,
+                                        AccountEventKind::Snapshot(snap),
+                                    ));
+                                }
+                                Err(err) => {
+                                    warn!(?err, "Futures UDS resync fetch_open_orders failed; preserving prev_open");
+                                    for bal in balances {
+                                        let _ = tx_r.send(AccountEvent::new(
+                                            Self::EXCHANGE,
+                                            AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                                        ));
+                                    }
+                                }
                             }
-                            prev_snap = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
-                            let snap = build_account_snapshot(Self::EXCHANGE, balances, &i, open_orders);
-                            let _ = tx_r.send(AccountEvent::new(
-                                Self::EXCHANGE,
-                                AccountEventKind::Snapshot(snap),
-                            ));
                         }
-                        let since = seen_r.lock().unwrap().0 - chrono::Duration::seconds(5);
-                        if let Ok(trades) = c.fetch_trades(since).await {
+                        if let Ok(trades) = c.fetch_trades(outage_since).await {
                             for tr in trades {
-                                let is_new = seen_r.lock().unwrap().1.insert(tr.id.clone());
-                                if is_new {
+                                if seen_r.record(tr.time_exchange, tr.id.clone()) {
                                     let _ = tx_r.send(AccountEvent::new(
                                         Self::EXCHANGE,
                                         AccountEventKind::Trade(tr),
@@ -487,23 +515,35 @@ impl ExecutionClient for BinanceFuturesClient {
                             };
                             if !ok {
                                 warn!("Futures WS user data stream keepalive failed, reconnecting UDS");
+                                let outage_since = uds_seen.last_time() - chrono::Duration::seconds(5);
                                 let _ = cur_streams.disconnect().await;
-                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
-                                    cur_streams = next_s;
-                                    _keep_uds = next_u;
-                                    prev_open = resync_after_reconnect(&mut prev_open).await;
+                                match client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
+                                    Ok((next_s, next_u)) => {
+                                        cur_streams = next_s;
+                                        _keep_uds = next_u;
+                                        prev_open = resync_after_reconnect(&mut prev_open, outage_since).await;
+                                    }
+                                    Err(err) => {
+                                        warn!(?err, "Futures WS user data stream keepalive reconnect failed");
+                                    }
                                 }
                             }
                         }
                         _ = health.tick() => {
                             if !cur_streams.is_connected().await {
                                 warn!("Futures WS user data stream disconnected, reconnecting UDS");
+                                let outage_since = uds_seen.last_time() - chrono::Duration::seconds(5);
                                 let _ = cur_streams.disconnect().await;
-                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
-                                    cur_streams = next_s;
-                                    _keep_uds = next_u;
-                                    prev_open = resync_after_reconnect(&mut prev_open).await;
-                                    info!("Futures WS User Data Stream reconnected");
+                                match client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
+                                    Ok((next_s, next_u)) => {
+                                        cur_streams = next_s;
+                                        _keep_uds = next_u;
+                                        prev_open = resync_after_reconnect(&mut prev_open, outage_since).await;
+                                        info!("Futures WS User Data Stream reconnected");
+                                    }
+                                    Err(err) => {
+                                        warn!(?err, "Futures WS user data stream health reconnect failed");
+                                    }
                                 }
                             }
                         }
@@ -543,13 +583,15 @@ impl ExecutionClient for BinanceFuturesClient {
         let c1 = self.clone();
         let c2 = self.clone();
         let assets = assets.to_vec();
-        let instruments = instruments.to_vec();
+        let instruments_vec = instruments.to_vec();
+        let instruments_poll = instruments_vec.clone();
         Ok(spawn_account_poller(
             Self::EXCHANGE,
+            instruments_poll,
             move || {
                 let c = c1.clone();
                 let a = assets.clone();
-                let i = instruments.clone();
+                let i = instruments_vec.clone();
                 async move { c.account_snapshot(&a, &i).await }
             },
             move |since| {
@@ -638,6 +680,9 @@ impl ExecutionClient for BinanceFuturesClient {
             let mut builder = WsNewOrderParams::builder(symbol, side, order_type)
                 .quantity(request.state.quantity)
                 .new_client_order_id(request.key.cid.0.to_string());
+            if is_close_client_order_id(&request.key.cid.0) {
+                builder = builder.reduce_only(WsNewOrderReduceOnlyEnum::True);
+            }
 
             if request.state.kind == OrderKind::Limit {
                 builder = builder
@@ -689,6 +734,9 @@ impl ExecutionClient for BinanceFuturesClient {
             let mut builder = NewOrderParams::builder(symbol, side, order_type)
                 .quantity(request.state.quantity)
                 .new_client_order_id(request.key.cid.0.to_string());
+            if is_close_client_order_id(&request.key.cid.0) {
+                builder = builder.reduce_only(NewOrderReduceOnlyEnum::True);
+            }
 
             if request.state.kind == OrderKind::Limit {
                 builder = builder

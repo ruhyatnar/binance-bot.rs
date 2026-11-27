@@ -38,9 +38,40 @@ pub struct RiskConfig {
     pub futures_isolated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StrategyParamsConfig {
+    pub trend_fast_ema: usize,
+    pub trend_slow_ema: usize,
+    pub trend_rsi_period: usize,
+    pub grid_spacing_pct: Decimal,
+    pub grid_levels: usize,
+    pub dca_step_pct: Decimal,
+    pub dca_take_profit_pct: Decimal,
+    pub dca_cooldown_secs: i64,
+    pub dca_max_steps: usize,
+}
+
+impl Default for StrategyParamsConfig {
+    fn default() -> Self {
+        Self {
+            trend_fast_ema: 9,
+            trend_slow_ema: 21,
+            trend_rsi_period: 14,
+            grid_spacing_pct: rust_decimal_macros::dec!(0.005),
+            grid_levels: 3,
+            dca_step_pct: rust_decimal_macros::dec!(0.02),
+            dca_take_profit_pct: rust_decimal_macros::dec!(0.03),
+            dca_cooldown_secs: 60,
+            dca_max_steps: 5,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotConfig {
-    #[serde(default)]
+    #[serde(skip)]
     pub testnet: bool,
     #[serde(skip)]
     pub api_key: Option<String>,
@@ -60,6 +91,8 @@ pub struct BotConfig {
     pub risk: RiskConfig,
     #[serde(default = "default_candle_interval")]
     pub candle_interval_secs: u64,
+    #[serde(default)]
+    pub strategies: StrategyParamsConfig,
 }
 
 impl std::fmt::Debug for BotConfig {
@@ -85,6 +118,7 @@ impl std::fmt::Debug for BotConfig {
             .field("scanner", &self.scanner)
             .field("risk", &self.risk)
             .field("candle_interval_secs", &self.candle_interval_secs)
+            .field("strategies", &self.strategies)
             .finish()
     }
 }
@@ -122,9 +156,12 @@ fn validate_key_pair(
         anyhow::bail!("{label} trading requires API secret or private_key_path");
     }
     if let Some(path) = private_key_path {
-        std::fs::File::open(path).map_err(|e| {
+        let pem = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("BINANCE_PRIVATE_KEY_PATH '{path}' cannot be opened: {e}")
         })?;
+        if !pem.contains("BEGIN ") || !pem.contains("PRIVATE KEY") {
+            anyhow::bail!("BINANCE_PRIVATE_KEY_PATH '{path}' does not look like a PEM private key");
+        }
     }
     Ok(())
 }
@@ -204,6 +241,21 @@ impl BotConfig {
             );
         }
 
+        if cfg.strategies.trend_fast_ema == 0
+            || cfg.strategies.trend_fast_ema >= cfg.strategies.trend_slow_ema
+            || cfg.strategies.trend_rsi_period < 2
+            || cfg.strategies.grid_spacing_pct <= Decimal::ZERO
+            || cfg.strategies.grid_levels == 0
+            || cfg.strategies.dca_step_pct <= Decimal::ZERO
+            || cfg.strategies.dca_take_profit_pct <= Decimal::ZERO
+            || cfg.strategies.dca_cooldown_secs < 0
+            || cfg.strategies.dca_max_steps == 0
+        {
+            anyhow::bail!(
+                "invalid [strategies] parameters: check EMA periods, RSI >= 2, positive grid/DCA percentages/levels, cooldown >= 0, dca_max_steps >= 1"
+            );
+        }
+
         for pair in &cfg.static_pairs {
             let upper = pair.symbol.to_ascii_uppercase();
             if upper.len() <= 4 || !upper.ends_with("USDT") {
@@ -220,6 +272,14 @@ impl BotConfig {
                     anyhow::bail!("unknown strategy '{s}' in static_pair '{}'", pair.symbol);
                 }
             }
+            if pair.strategies.iter().any(|s| s == "smart_dca")
+                && pair.strategies.iter().any(|s| s == "trend_momentum")
+            {
+                anyhow::bail!(
+                    "static_pair '{}' combines conflicting strategies 'smart_dca' and 'trend_momentum'",
+                    pair.symbol
+                );
+            }
         }
         if cfg.scanner.enabled && cfg.scanner.dynamic_strategies.is_empty() {
             anyhow::bail!("scanner.dynamic_strategies must not be empty when scanner is enabled");
@@ -228,6 +288,13 @@ impl BotConfig {
             if !KNOWN_STRATEGIES.contains(&s.as_str()) {
                 anyhow::bail!("unknown strategy '{s}' in scanner.dynamic_strategies");
             }
+        }
+        if cfg.scanner.dynamic_strategies.iter().any(|s| s == "smart_dca")
+            && cfg.scanner.dynamic_strategies.iter().any(|s| s == "trend_momentum")
+        {
+            anyhow::bail!(
+                "scanner.dynamic_strategies combines conflicting strategies 'smart_dca' and 'trend_momentum'"
+            );
         }
 
         let uses_spot = cfg.static_pairs.iter().any(|p| p.market == MarketKind::Spot)
@@ -365,16 +432,33 @@ futures_isolated = true
         assert!(!dbg.contains("my-pass"));
         assert!(dbg.contains("[REDACTED]"));
 
+        assert!(
+            BotConfig::from_toml_str(
+                SAMPLE_TOML,
+                Some("my-key".into()),
+                None,
+                Some("Cargo.toml".into()),
+                None,
+                true,
+            )
+            .is_err(),
+            "non-PEM file must be rejected"
+        );
+
+        let pem_path = std::env::temp_dir().join(format!("binance_bot_test_{}.pem", std::process::id()));
+        std::fs::write(&pem_path, "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n")
+            .expect("write temp pem");
         let ed_cfg = BotConfig::from_toml_str(
             SAMPLE_TOML,
             Some("my-key".into()),
             None,
-            Some("Cargo.toml".into()),
+            Some(pem_path.to_string_lossy().into_owned()),
             None,
             true,
         )
         .expect("live with existing private_key_path should load");
         assert!(ed_cfg.private_key_path.is_some());
+        let _ = std::fs::remove_file(&pem_path);
     }
 
     #[test]
@@ -532,6 +616,39 @@ futures_isolated = true
         let bad_interval = SAMPLE_TOML.replace("candle_interval_secs = 60", "candle_interval_secs = 45");
         assert!(
             BotConfig::from_toml_str(&bad_interval, Some("k".into()), Some("s".into()), None, None, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_rejects_conflicting_strategies_toml_testnet_and_invalid_strategy_params() {
+        let conflict = SAMPLE_TOML.replace(
+            r#"strategies = ["grid"]"#,
+            r#"strategies = ["smart_dca", "trend_momentum"]"#,
+        );
+        assert!(
+            BotConfig::from_toml_str(&conflict, Some("k".into()), Some("s".into()), None, None, true)
+                .is_err()
+        );
+
+        let with_testnet = format!("testnet = false\n{SAMPLE_TOML}");
+        assert!(
+            BotConfig::from_toml_str(&with_testnet, Some("k".into()), Some("s".into()), None, None, true)
+                .is_err()
+        );
+
+        let custom_strat = format!(
+            "{SAMPLE_TOML}\n[strategies]\ntrend_fast_ema = 5\ntrend_slow_ema = 15\ngrid_levels = 4\ndca_max_steps = 3\n"
+        );
+        let parsed = BotConfig::from_toml_str(&custom_strat, Some("k".into()), Some("s".into()), None, None, true)
+            .expect("custom [strategies] should parse");
+        assert_eq!(parsed.strategies.trend_fast_ema, 5);
+        assert_eq!(parsed.strategies.grid_levels, 4);
+        assert_eq!(parsed.strategies.dca_max_steps, 3);
+
+        let bad_ema = format!("{SAMPLE_TOML}\n[strategies]\ntrend_fast_ema = 21\ntrend_slow_ema = 9\n");
+        assert!(
+            BotConfig::from_toml_str(&bad_ema, Some("k".into()), Some("s".into()), None, None, true)
                 .is_err()
         );
     }

@@ -8,6 +8,14 @@ use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[derive(Debug, Clone)]
+struct DcaTrack {
+    last_pos_qty: Decimal,
+    anchor_price: Decimal,
+    steps: usize,
+    last_attempt_time: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub struct SmartDcaStrategy {
     pub step_pct: Decimal,
@@ -15,7 +23,7 @@ pub struct SmartDcaStrategy {
     pub order_notional_usdt: Decimal,
     pub cooldown_secs: i64,
     pub max_steps: usize,
-    dca_state: Mutex<HashMap<InstrumentIndex, (Decimal, DateTime<Utc>, usize)>>,
+    dca_state: Mutex<HashMap<InstrumentIndex, DcaTrack>>,
 }
 
 impl Clone for SmartDcaStrategy {
@@ -81,17 +89,6 @@ impl BotStrategy for SmartDcaStrategy {
                 if entry <= Decimal::ZERO {
                     return Vec::new();
                 }
-                let tp_price = entry * (Decimal::ONE + self.take_profit_pct);
-                if price >= tp_price {
-                    self.dca_state.lock().unwrap().remove(&instrument.key);
-                    return vec![SignalOrder {
-                        side: barter_instrument::Side::Sell,
-                        price,
-                        quantity: pos.quantity_abs,
-                        kind: barter_execution::order::OrderKind::Market,
-                        strategy_id: self.id(),
-                    }];
-                }
 
                 let now = instrument
                     .data
@@ -101,22 +98,43 @@ impl BotStrategy for SmartDcaStrategy {
                     .map(|c| c.open_time)
                     .unwrap_or_else(Utc::now);
                 let mut guard = self.dca_state.lock().unwrap();
-                let (anchor_price, last_time, steps) = guard
-                    .get(&instrument.key)
-                    .copied()
-                    .unwrap_or((entry, DateTime::<Utc>::UNIX_EPOCH, 0));
+                let track = guard.entry(instrument.key).or_insert(DcaTrack {
+                    last_pos_qty: pos.quantity_abs,
+                    anchor_price: entry,
+                    steps: 0,
+                    last_attempt_time: DateTime::<Utc>::UNIX_EPOCH,
+                });
 
-                if steps >= self.max_steps {
+                if pos.quantity_abs > track.last_pos_qty {
+                    track.steps += 1;
+                    track.last_pos_qty = pos.quantity_abs;
+                    track.anchor_price = price;
+                } else if pos.quantity_abs < track.last_pos_qty {
+                    track.last_pos_qty = pos.quantity_abs;
+                }
+
+                let tp_price = entry * (Decimal::ONE + self.take_profit_pct);
+                if price >= tp_price {
+                    return vec![SignalOrder {
+                        side: barter_instrument::Side::Sell,
+                        price,
+                        quantity: pos.quantity_abs,
+                        kind: barter_execution::order::OrderKind::Market,
+                        strategy_id: self.id(),
+                    }];
+                }
+
+                if track.steps >= self.max_steps {
                     return Vec::new();
                 }
-                if (now - last_time).num_seconds() < self.cooldown_secs {
+                if (now - track.last_attempt_time).num_seconds() < self.cooldown_secs {
                     return Vec::new();
                 }
-                let dca_price = anchor_price * (Decimal::ONE - self.step_pct);
+                let dca_price = track.anchor_price * (Decimal::ONE - self.step_pct);
                 if price <= dca_price {
                     let qty = self.order_notional_usdt / price;
                     if qty > Decimal::ZERO {
-                        guard.insert(instrument.key, (price, now, steps + 1));
+                        track.last_attempt_time = now;
                         return vec![SignalOrder {
                             side: barter_instrument::Side::Buy,
                             price,
@@ -288,7 +306,7 @@ mod tests {
             .update(t0 + chrono::Duration::seconds(10), dec!(94), dec!(1));
         assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
 
-        // After cooldown AND another 2% drop below 97 -> fires step 2
+        // After cooldown WITHOUT any fill (quantity_abs unchanged): retries WITHOUT consuming a step
         state
             .instruments
             .instrument_index_mut(&InstrumentIndex(0))
@@ -297,13 +315,50 @@ mod tests {
             .update(t0 + chrono::Duration::seconds(60), dec!(94), dec!(1));
         assert_eq!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).len(), 1);
 
+        // Simulate fill #1 (+0.5) and fill #2 (+0.5) -> reaches max_steps = 2
+        for (i, fill_ts) in [(2, t0 + chrono::Duration::seconds(65)), (3, t0 + chrono::Duration::seconds(125))] {
+            let inst_m = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+            inst_m.position.update_from_trade(&Trade {
+                id: TradeId::new(format!("t{i}")),
+                order_id: OrderId::new(format!("o{i}")),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("smart_dca"),
+                time_exchange: fill_ts,
+                side: Side::Buy,
+                price: dec!(94),
+                quantity: dec!(0.5),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+            inst_m.data.candles.update(fill_ts, dec!(91), dec!(1));
+            let _ = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        }
+
         // After max_steps=2 reached -> must NOT fire step 3 even after cooldown & deeper drop
         state
             .instruments
             .instrument_index_mut(&InstrumentIndex(0))
             .data
             .candles
-            .update(t0 + chrono::Duration::seconds(120), dec!(90), dec!(1));
+            .update(t0 + chrono::Duration::seconds(200), dec!(85), dec!(1));
+        assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
+
+        // Even if a TP signal is emitted (e.g. refused by risk), steps remain intact until position closes
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(260), dec!(110), dec!(1));
+        let tp = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(tp.len(), 1);
+        assert_eq!(tp[0].side, Side::Sell);
+
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(t0 + chrono::Duration::seconds(320), dec!(80), dec!(1));
         assert!(strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0))).is_empty());
     }
 }

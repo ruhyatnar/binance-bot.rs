@@ -59,6 +59,75 @@ impl TerminalOrderTracker {
     }
 }
 
+#[derive(Debug)]
+pub struct SeenTradeTracker {
+    inner: Mutex<(DateTime<Utc>, VecDeque<TradeId>, HashSet<TradeId>)>,
+}
+
+impl SeenTradeTracker {
+    const MAX_ENTRIES: usize = 2048;
+
+    pub fn new(initial_time: DateTime<Utc>) -> Self {
+        Self {
+            inner: Mutex::new((initial_time, VecDeque::new(), HashSet::new())),
+        }
+    }
+
+    pub fn last_time(&self) -> DateTime<Utc> {
+        self.inner.lock().unwrap().0
+    }
+
+    pub fn record(&self, time: DateTime<Utc>, id: TradeId) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if time > guard.0 {
+            guard.0 = time;
+        }
+        if !guard.2.insert(id.clone()) {
+            return false;
+        }
+        guard.1.push_back(id);
+        while guard.1.len() > Self::MAX_ENTRIES {
+            if let Some(old) = guard.1.pop_front() {
+                guard.2.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+pub fn tagged_client_order_id(strategy: &StrategyId) -> ClientOrderId {
+    let prefix = match strategy.0.as_str() {
+        "grid" => Some("grid_"),
+        "smart_dca" => Some("dca_"),
+        "trend_momentum" => Some("trd_"),
+        "router" => Some("cls_"),
+        _ => None,
+    };
+    let raw = ClientOrderId::random();
+    match prefix {
+        Some(p) => ClientOrderId::new(format!("{p}{}", raw.0)),
+        None => raw,
+    }
+}
+
+pub fn strategy_id_from_cid(cid: &str) -> StrategyId {
+    if cid.starts_with("grid_") {
+        StrategyId::new("grid")
+    } else if cid.starts_with("dca_") {
+        StrategyId::new("smart_dca")
+    } else if cid.starts_with("trd_") {
+        StrategyId::new("trend_momentum")
+    } else if cid.starts_with("cls_") {
+        StrategyId::new("router")
+    } else {
+        StrategyId::new("unknown")
+    }
+}
+
+pub fn is_close_client_order_id(cid: &str) -> bool {
+    cid.starts_with("cls_")
+}
+
 #[derive(Clone)]
 pub struct BinanceExecutionConfig {
     pub api_key: String,
@@ -189,13 +258,14 @@ pub fn parse_open_order(
     let cid = client_order_id
         .map(ClientOrderId::new)
         .unwrap_or_else(ClientOrderId::random);
+    let strategy = strategy_id_from_cid(&cid.0);
     let oid = OrderId::new(order_id.map(|id| id.to_string()).unwrap_or_default());
 
     Order::new(
         OrderKey::new(
             exchange,
             InstrumentNameExchange::new(symbol),
-            StrategyId::new("unknown"),
+            strategy,
             cid,
         ),
         side,
@@ -223,7 +293,10 @@ pub fn is_transport_error(msg: &str) -> bool {
     [
         "timeout",
         "timed out",
-        "closed",
+        "connection closed",
+        "socket closed",
+        "stream closed",
+        "channel closed",
         "disconnect",
         "connection",
         "socket",
@@ -411,11 +484,13 @@ pub fn parse_order_snapshot(
         _ => OrderKind::Market,
     };
 
+    let strategy = strategy_id_from_cid(&cid_str);
+
     Some(Order::new(
         OrderKey::new(
             exchange,
             InstrumentNameExchange::new(symbol),
-            StrategyId::new("unknown"),
+            strategy,
             ClientOrderId::new(cid_str),
         ),
         side,
@@ -481,8 +556,21 @@ pub fn cancel_ok(
     UnindexedOrderResponseCancel::new(key, Ok(Cancelled::new(oid, Utc::now())))
 }
 
+pub fn compute_poll_since(
+    cursors: &HashMap<InstrumentNameExchange, (DateTime<Utc>, HashSet<TradeId>)>,
+    global_since: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let base = cursors
+        .values()
+        .map(|(ts, _)| *ts)
+        .min()
+        .unwrap_or(global_since);
+    base - chrono::Duration::seconds(5)
+}
+
 pub fn spawn_account_poller<S, SFut, T, TFut>(
     exchange: ExchangeId,
+    symbols: Vec<InstrumentNameExchange>,
     fetch_snapshot: S,
     fetch_trades: T,
 ) -> BoxStream<'static, UnindexedAccountEvent>
@@ -501,7 +589,10 @@ where
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let global_since = Utc::now();
         let mut trade_cursors: HashMap<InstrumentNameExchange, (DateTime<Utc>, HashSet<TradeId>)> =
-            HashMap::new();
+            symbols
+                .into_iter()
+                .map(|sym| (sym, (global_since, HashSet::new())))
+                .collect();
         let mut prev_open: HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> =
             HashMap::new();
 
@@ -553,11 +644,7 @@ where
                 }
             }
 
-            let poll_since = trade_cursors
-                .values()
-                .map(|(ts, _)| *ts)
-                .min()
-                .unwrap_or(global_since);
+            let poll_since = compute_poll_since(&trade_cursors, global_since);
             match fetch_trades(poll_since).await {
                 Ok(trades) => {
                     for trade in filter_new_trades(trades, &mut trade_cursors, global_since) {
@@ -810,5 +897,63 @@ mod tests {
             make_tr("b1", "ETHUSDT", t2),
         ];
         assert!(filter_new_trades(dup, &mut cursors, t0).is_empty());
+    }
+
+    #[test]
+    fn test_strategy_id_roundtrips_through_client_order_id_and_parse_open_order() {
+        for name in ["grid", "smart_dca", "trend_momentum", "router"] {
+            let sid = StrategyId::new(name);
+            let cid = tagged_client_order_id(&sid);
+            assert!(cid.0.len() <= 36);
+            assert_eq!(strategy_id_from_cid(&cid.0), sid);
+
+            let parsed = parse_open_order(
+                ExchangeId::BinanceSpot,
+                "BTCUSDT".into(),
+                Some("BUY"),
+                Some("LIMIT"),
+                Some("50000"),
+                Some("0.01"),
+                Some("0"),
+                Some(1_700_000_000_000),
+                Some(cid.0.to_string()),
+                Some(42),
+            );
+            assert_eq!(parsed.key.strategy, sid);
+        }
+        assert!(is_close_client_order_id(&tagged_client_order_id(&StrategyId::new("router")).0));
+        assert!(!is_close_client_order_id(&tagged_client_order_id(&StrategyId::new("grid")).0));
+    }
+
+    #[test]
+    fn test_is_transport_error_does_not_match_market_is_closed() {
+        assert!(!is_transport_error("Market is closed"));
+        assert!(is_transport_error("WebSocket connection closed"));
+        assert!(is_transport_error("stream closed unexpectedly"));
+    }
+
+    #[test]
+    fn test_seen_trade_tracker_bounds_size_and_tracks_last_time() {
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = DateTime::from_timestamp(1_700_000_010, 0).unwrap();
+        let tracker = SeenTradeTracker::new(t0);
+        assert_eq!(tracker.last_time(), t0);
+        assert!(tracker.record(t1, TradeId::new("1")));
+        assert!(!tracker.record(t1, TradeId::new("1")));
+        assert_eq!(tracker.last_time(), t1);
+        for i in 2..=2100 {
+            assert!(tracker.record(t1, TradeId::new(i.to_string())));
+        }
+        assert_eq!(tracker.inner.lock().unwrap().2.len(), SeenTradeTracker::MAX_ENTRIES);
+    }
+
+    #[test]
+    fn test_compute_poll_since_retains_untraded_symbol_cursor() {
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+        let mut cursors = HashMap::new();
+        cursors.insert(InstrumentNameExchange::new("BTCUSDT"), (t1, HashSet::new()));
+        cursors.insert(InstrumentNameExchange::new("ETHUSDT"), (t0, HashSet::new()));
+        assert_eq!(compute_poll_since(&cursors, t0), t0 - chrono::Duration::seconds(5));
     }
 }

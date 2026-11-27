@@ -3,12 +3,12 @@ candle_interval_secs = 60
 [[static_pairs]]
 symbol = "BTCUSDT"
 market = "spot"
-strategies = ["trend_momentum", "grid", "smart_dca"]
+strategies = ["grid"]
 
 [[static_pairs]]
 symbol = "ETHUSDT"
 market = "futures"
-strategies = ["trend_momentum", "grid"]
+strategies = ["trend_momentum"]
 
 [scanner]
 enabled = true

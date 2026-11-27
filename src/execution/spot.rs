@@ -1,8 +1,9 @@
 use crate::execution::{
-    BinanceExecutionConfig, TerminalOrderTracker, build_account_snapshot, build_rest_config,
-    build_ws_api_config, cancel_error, cancel_ok, classify_open_response, classify_order_error,
-    clone_order_key, diff_disappeared_orders, is_transport_error, parse_dec, parse_open_order,
-    parse_order_snapshot, parse_trade_row, resolve_cancel_id, spawn_account_poller,
+    BinanceExecutionConfig, SeenTradeTracker, TerminalOrderTracker, build_account_snapshot,
+    build_rest_config, build_ws_api_config, cancel_error, cancel_ok, classify_open_response,
+    classify_order_error, clone_order_key, diff_disappeared_orders, is_transport_error, parse_dec,
+    parse_open_order, parse_order_snapshot, parse_trade_row, resolve_cancel_id,
+    spawn_account_poller,
 };
 use barter_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
@@ -39,7 +40,10 @@ use binance_sdk::spot::{
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -49,7 +53,8 @@ use tracing::{debug, info, warn};
 pub struct BinanceSpotClient {
     config: BinanceExecutionConfig,
     rest: RestApi,
-    ws: Arc<Mutex<Option<WebsocketApi>>>,
+    ws: Arc<Mutex<Option<(u64, WebsocketApi)>>>,
+    ws_gen: Arc<AtomicU64>,
     terminal_cids: Arc<TerminalOrderTracker>,
 }
 
@@ -71,13 +76,14 @@ impl BinanceSpotClient {
         }
     }
 
-    async fn get_ws(&self) -> anyhow::Result<WebsocketApi> {
+    async fn get_ws_with_gen(&self) -> anyhow::Result<(u64, WebsocketApi)> {
         let mut guard = self.ws.lock().await;
-        if let Some(conn) = guard.as_ref() {
+        if let Some((gen_id, conn)) = guard.as_ref() {
             if conn.is_connected().await {
-                return Ok(conn.clone());
+                return Ok((*gen_id, conn.clone()));
             }
         }
+        let old = guard.take().map(|(_, c)| c);
         let conf = build_ws_api_config(&self.config);
         let handle = if self.config.testnet {
             SpotWsApi::testnet(conf)
@@ -85,14 +91,106 @@ impl BinanceSpotClient {
             SpotWsApi::production(conf)
         };
         let conn = handle.connect().await?;
-        *guard = Some(conn.clone());
-        Ok(conn)
+        let next_gen = self.ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *guard = Some((next_gen, conn.clone()));
+        drop(guard);
+        if let Some(old_conn) = old {
+            let _ = old_conn.disconnect().await;
+        }
+        Ok((next_gen, conn))
+    }
+
+    async fn get_ws(&self) -> anyhow::Result<WebsocketApi> {
+        self.get_ws_with_gen().await.map(|(_, conn)| conn)
+    }
+
+    async fn clear_ws_gen(&self, expected_gen: u64) {
+        let removed = {
+            let mut guard = self.ws.lock().await;
+            match guard.as_ref() {
+                Some((g, _)) if *g == expected_gen => guard.take().map(|(_, c)| c),
+                _ => None,
+            }
+        };
+        if let Some(old) = removed {
+            let _ = old.disconnect().await;
+        }
     }
 
     async fn clear_ws_if_transport(&self, err_msg: &str) {
         if is_transport_error(err_msg) {
-            *self.ws.lock().await = None;
+            let removed = self.ws.lock().await.take().map(|(_, c)| c);
+            if let Some(old) = removed {
+                let _ = old.disconnect().await;
+            }
         }
+    }
+
+    async fn connect_uds_stream(
+        &self,
+        wanted_assets: &HashSet<String>,
+        tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
+        uds_seen: &Arc<SeenTradeTracker>,
+    ) -> anyhow::Result<(u64, WebsocketApi, Box<dyn std::any::Any + Send>)> {
+        let (ws_gen, ws) = self.get_ws_with_gen().await?;
+        let (_resp, uds_stream) = match ws
+            .user_data_stream_subscribe_signature(UserDataStreamSubscribeSignatureParams::default())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.clear_ws_if_transport(&err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        let wanted_assets = wanted_assets.clone();
+        let tx_msg = tx.clone();
+        let terminal_bg = Arc::clone(&self.terminal_cids);
+        let seen_bg = Arc::clone(uds_seen);
+        uds_stream.on_message(move |event| match event {
+            UserDataStreamEventsResponse::ExecutionReport(rep) => {
+                if let Some(trade) = parse_spot_execution_report_trade(&rep) {
+                    let _ = seen_bg.record(trade.time_exchange, trade.id.clone());
+                    let _ = tx_msg.send(AccountEvent::new(
+                        Self::EXCHANGE,
+                        AccountEventKind::Trade(trade),
+                    ));
+                }
+                if let Some(order) = parse_spot_execution_report_order(&rep) {
+                    if matches!(order.state, OrderState::Inactive(_)) {
+                        terminal_bg.record_terminal(order.key.cid.clone());
+                    }
+                    let _ = tx_msg.send(AccountEvent::new(
+                        Self::EXCHANGE,
+                        AccountEventKind::OrderSnapshot(Snapshot(order)),
+                    ));
+                }
+            }
+            UserDataStreamEventsResponse::OutboundAccountPosition(pos) => {
+                let now = pos
+                    .e_uppercase
+                    .and_then(DateTime::from_timestamp_millis)
+                    .unwrap_or_else(Utc::now);
+                for b in pos.b_uppercase.unwrap_or_default() {
+                    if let Some(bal) = Self::map_balance_row(
+                        b.a,
+                        b.f.as_deref(),
+                        b.l.as_deref(),
+                        &wanted_assets,
+                        now,
+                    ) {
+                        let _ = tx_msg.send(AccountEvent::new(
+                            Self::EXCHANGE,
+                            AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        Ok((ws_gen, ws, Box::new(uds_stream)))
     }
 
     fn map_balance_row(
@@ -290,6 +388,7 @@ impl ExecutionClient for BinanceSpotClient {
             config,
             rest,
             ws: Arc::new(Mutex::new(None)),
+            ws_gen: Arc::new(AtomicU64::new(0)),
             terminal_cids: Arc::new(TerminalOrderTracker::default()),
         }
     }
@@ -314,137 +413,166 @@ impl ExecutionClient for BinanceSpotClient {
         assets: &[AssetNameExchange],
         instruments: &[InstrumentNameExchange],
     ) -> Result<Self::AccountStream, UnindexedClientError> {
-        match self.get_ws().await {
-            Ok(ws) => match ws
-                .user_data_stream_subscribe_signature(
-                    UserDataStreamSubscribeSignatureParams::default(),
-                )
-                .await
-            {
-                Ok((_resp, uds_stream)) => {
-                    info!(
-                        testnet = self.config.testnet,
-                        "Spot User Data Stream subscribed via WebSocket API"
-                    );
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    let wanted_assets: HashSet<String> =
-                        assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
-                    let tx_msg = tx.clone();
-                    let terminal_bg = Arc::clone(&self.terminal_cids);
-                    uds_stream.on_message(move |event| match event {
-                        UserDataStreamEventsResponse::ExecutionReport(rep) => {
-                            if let Some(trade) = parse_spot_execution_report_trade(&rep) {
-                                let _ = tx_msg.send(AccountEvent::new(
-                                    Self::EXCHANGE,
-                                    AccountEventKind::Trade(trade),
-                                ));
-                            }
-                            if let Some(order) = parse_spot_execution_report_order(&rep) {
-                                if matches!(order.state, OrderState::Inactive(_)) {
-                                    terminal_bg.record_terminal(order.key.cid.clone());
-                                }
-                                let _ = tx_msg.send(AccountEvent::new(
-                                    Self::EXCHANGE,
-                                    AccountEventKind::OrderSnapshot(Snapshot(order)),
-                                ));
-                            }
-                        }
-                        UserDataStreamEventsResponse::OutboundAccountPosition(pos) => {
-                            let now = pos
-                                .e_uppercase
-                                .and_then(DateTime::from_timestamp_millis)
-                                .unwrap_or_else(Utc::now);
-                            for b in pos.b_uppercase.unwrap_or_default() {
-                                if let Some(bal) = Self::map_balance_row(
-                                    b.a,
-                                    b.f.as_deref(),
-                                    b.l.as_deref(),
-                                    &wanted_assets,
-                                    now,
-                                ) {
-                                    let _ = tx_msg.send(AccountEvent::new(
-                                        Self::EXCHANGE,
-                                        AccountEventKind::BalanceSnapshot(Snapshot(bal)),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {}
-                    });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let wanted_assets: HashSet<String> =
+            assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
+        let uds_seen = Arc::new(SeenTradeTracker::new(Utc::now()));
 
-                    let client_bg = self.clone();
-                    let assets_bg = assets.to_vec();
-                    let instruments_bg = instruments.to_vec();
-                    tokio::spawn(async move {
-                        let _keep_uds = uds_stream;
-                        let mut reconcile = tokio::time::interval(Duration::from_secs(60));
-                        reconcile.tick().await;
-                        let mut health = tokio::time::interval(Duration::from_secs(10));
-                        health.tick().await;
-                        let mut prev_open: HashMap<barter_execution::order::id::ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> = HashMap::new();
-                        loop {
-                            tokio::select! {
-                                _ = tx.closed() => break,
-                                _ = health.tick() => {
-                                    if !ws.is_connected().await {
-                                        warn!("Spot WS User Data Stream disconnected, triggering reconnect");
-                                        *client_bg.ws.lock().await = None;
-                                        break;
+        match self.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
+            Ok((init_gen, init_ws, init_uds)) => {
+                info!(
+                    testnet = self.config.testnet,
+                    "Spot User Data Stream subscribed via WebSocket API"
+                );
+
+                let client_bg = self.clone();
+                let assets_bg = assets.to_vec();
+                let instruments_bg = instruments.to_vec();
+                tokio::spawn(async move {
+                    let mut cur_gen = init_gen;
+                    let mut cur_ws = init_ws;
+                    let mut _keep_uds = init_uds;
+                    let mut reconcile = tokio::time::interval(Duration::from_secs(60));
+                    reconcile.tick().await;
+                    let mut health = tokio::time::interval(Duration::from_secs(10));
+                    health.tick().await;
+                    let mut prev_open: HashMap<barter_execution::order::id::ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> = HashMap::new();
+
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            _ = health.tick() => {
+                                if !cur_ws.is_connected().await {
+                                    warn!("Spot WS User Data Stream disconnected, reconnecting UDS");
+                                    let outage_since = uds_seen.last_time() - chrono::Duration::seconds(5);
+                                    client_bg.clear_ws_gen(cur_gen).await;
+                                    match client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
+                                        Ok((next_gen, next_ws, next_uds)) => {
+                                            cur_gen = next_gen;
+                                            cur_ws = next_ws;
+                                            _keep_uds = next_uds;
+                                            if let Ok(balances) = client_bg.fetch_balances(&assets_bg).await {
+                                                match client_bg.fetch_open_orders(&instruments_bg).await {
+                                                    Ok(open_orders) => {
+                                                        for disappeared in diff_disappeared_orders(&prev_open, &open_orders) {
+                                                            if tx.send(AccountEvent::new(
+                                                                Self::EXCHANGE,
+                                                                AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                                            )).is_err() {
+                                                                return;
+                                                            }
+                                                        }
+                                                        prev_open = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
+                                                        let snapshot = build_account_snapshot(
+                                                            Self::EXCHANGE,
+                                                            balances,
+                                                            &instruments_bg,
+                                                            open_orders,
+                                                        );
+                                                        if tx.send(AccountEvent::new(
+                                                            Self::EXCHANGE,
+                                                            AccountEventKind::Snapshot(snapshot),
+                                                        )).is_err() {
+                                                            return;
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(?err, "Spot UDS resync fetch_open_orders failed; preserving prev_open");
+                                                        for bal in balances {
+                                                            if tx.send(AccountEvent::new(
+                                                                Self::EXCHANGE,
+                                                                AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                                                            )).is_err() {
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Ok(trades) = client_bg.fetch_trades(outage_since).await {
+                                                for tr in trades {
+                                                    if uds_seen.record(tr.time_exchange, tr.id.clone()) {
+                                                        if tx.send(AccountEvent::new(
+                                                            Self::EXCHANGE,
+                                                            AccountEventKind::Trade(tr),
+                                                        )).is_err() {
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            info!("Spot WS User Data Stream reconnected");
+                                        }
+                                        Err(err) => {
+                                            warn!(?err, "Spot WS User Data Stream reconnect failed; will retry");
+                                        }
                                     }
                                 }
-                                _ = reconcile.tick() => {
-                                    if let Ok(balances) = client_bg.fetch_balances(&assets_bg).await {
-                                        let open_orders = client_bg.fetch_open_orders(&instruments_bg).await.unwrap_or_default();
-                                        for disappeared in diff_disappeared_orders(&prev_open, &open_orders) {
+                            }
+                            _ = reconcile.tick() => {
+                                if let Ok(balances) = client_bg.fetch_balances(&assets_bg).await {
+                                    match client_bg.fetch_open_orders(&instruments_bg).await {
+                                        Ok(open_orders) => {
+                                            for disappeared in diff_disappeared_orders(&prev_open, &open_orders) {
+                                                if tx.send(AccountEvent::new(
+                                                    Self::EXCHANGE,
+                                                    AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                                )).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            prev_open = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
+                                            let snapshot = build_account_snapshot(
+                                                Self::EXCHANGE,
+                                                balances,
+                                                &instruments_bg,
+                                                open_orders,
+                                            );
                                             if tx.send(AccountEvent::new(
                                                 Self::EXCHANGE,
-                                                AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                                AccountEventKind::Snapshot(snapshot),
                                             )).is_err() {
-                                                return;
+                                                break;
                                             }
                                         }
-                                        prev_open = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
-                                        let snapshot = build_account_snapshot(
-                                            Self::EXCHANGE,
-                                            balances,
-                                            &instruments_bg,
-                                            open_orders,
-                                        );
-                                        if tx.send(AccountEvent::new(
-                                            Self::EXCHANGE,
-                                            AccountEventKind::Snapshot(snapshot),
-                                        )).is_err() {
-                                            break;
+                                        Err(err) => {
+                                            warn!(?err, "Spot reconcile fetch_open_orders failed; skipping order diff");
+                                            for bal in balances {
+                                                if tx.send(AccountEvent::new(
+                                                    Self::EXCHANGE,
+                                                    AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                                                )).is_err() {
+                                                    return;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        debug!("Spot WS User Data Stream task stopped");
-                    });
+                    }
+                    debug!("Spot WS User Data Stream task stopped");
+                });
 
-                    return Ok(Box::pin(UnboundedReceiverStream::new(rx)));
-                }
-                Err(err) => {
-                    self.clear_ws_if_transport(&err.to_string()).await;
-                    warn!(?err, "Spot WS User Data Stream subscribe failed, falling back to REST poller");
-                }
-            },
+                return Ok(Box::pin(UnboundedReceiverStream::new(rx)));
+            }
             Err(err) => {
-                warn!(?err, "Spot WS connect failed for account_stream, falling back to REST poller");
+                warn!(?err, "Spot WS User Data Stream subscribe failed, falling back to REST poller");
             }
         }
 
         let c1 = self.clone();
         let c2 = self.clone();
         let assets = assets.to_vec();
-        let instruments = instruments.to_vec();
+        let instruments_vec = instruments.to_vec();
+        let instruments_poll = instruments_vec.clone();
         Ok(spawn_account_poller(
             Self::EXCHANGE,
+            instruments_poll,
             move || {
                 let c = c1.clone();
                 let a = assets.clone();
-                let i = instruments.clone();
+                let i = instruments_vec.clone();
                 async move { c.account_snapshot(&a, &i).await }
             },
             move |since| {
