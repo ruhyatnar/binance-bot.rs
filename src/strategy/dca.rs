@@ -60,7 +60,7 @@ impl BotStrategy for SmartDcaStrategy {
                     vec![SignalOrder {
                         side: barter_instrument::Side::Sell,
                         price,
-                        quantity: pos.quantity_abs_max,
+                        quantity: pos.quantity_abs,
                         kind: barter_execution::order::OrderKind::Market,
                         strategy_id: self.id(),
                     }]
@@ -130,5 +130,68 @@ mod tests {
         let signals = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].side, Side::Buy);
+    }
+
+    #[test]
+    fn test_smart_dca_uses_current_quantity_abs_for_take_profit_and_buys_on_dip() {
+        use barter_execution::order::id::OrderId;
+        use barter_execution::trade::{AssetFees, Trade, TradeId};
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        // Buy 2, sell 1 => quantity_abs=1, quantity_abs_max=2
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t1"),
+            order_id: OrderId::new("o1"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("smart_dca"),
+            time_exchange: Utc::now(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(2),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+        inst.position.update_from_trade(&Trade {
+            id: TradeId::new("t2"),
+            order_id: OrderId::new("o2"),
+            instrument: InstrumentIndex(0),
+            strategy: StrategyId::new("smart_dca"),
+            time_exchange: Utc::now(),
+            side: Side::Sell,
+            price: dec!(101),
+            quantity: dec!(1),
+            fees: AssetFees::quote_fees(dec!(0)),
+        });
+
+        let strat = SmartDcaStrategy::new(dec!(0.02), dec!(0.03), dec!(50));
+        // Dip below 98 => DCA buy
+        inst.data.candles.update(Utc::now(), dec!(97), dec!(1));
+        let dip = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(dip.len(), 1);
+        assert_eq!(dip[0].side, Side::Buy);
+
+        // Rally above 103 => TP sell with quantity_abs (1, not 2)
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(Utc::now() + chrono::Duration::seconds(60), dec!(104), dec!(1));
+        let tp = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(tp.len(), 1);
+        assert_eq!(tp[0].side, Side::Sell);
+        assert_eq!(tp[0].quantity, dec!(1));
     }
 }

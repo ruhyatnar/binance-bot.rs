@@ -2,8 +2,9 @@ pub mod dca;
 pub mod grid;
 pub mod trend;
 
-use crate::config::PairEntry;
+use crate::config::{MarketKind, PairEntry};
 use crate::market_data::BotInstrumentData;
+use crate::scanner::SymbolFilter;
 use barter::engine::Engine;
 use barter::engine::state::EngineState;
 use barter::engine::state::global::DefaultGlobalData;
@@ -22,6 +23,7 @@ use barter_instrument::Side;
 use barter_instrument::asset::AssetIndex;
 use barter_instrument::exchange::{ExchangeId, ExchangeIndex};
 use barter_instrument::instrument::InstrumentIndex;
+use barter_instrument::instrument::kind::InstrumentKind;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -44,11 +46,23 @@ pub trait BotStrategy: Send + Sync + Debug {
 pub struct StrategyRouter {
     pub id: StrategyId,
     strategies: HashMap<String, Box<dyn BotStrategy>>,
-    pair_assignments: HashMap<String, Vec<String>>,
+    pair_assignments: HashMap<(String, MarketKind), Vec<String>>,
+    symbol_filters: HashMap<(String, MarketKind), SymbolFilter>,
+}
+
+fn market_from_kind<T>(kind: &InstrumentKind<T>) -> MarketKind {
+    match kind {
+        InstrumentKind::Perpetual(_) => MarketKind::Futures,
+        _ => MarketKind::Spot,
+    }
 }
 
 impl StrategyRouter {
-    pub fn new(universe: &[PairEntry], order_notional_usdt: Decimal) -> Self {
+    pub fn new(
+        universe: &[PairEntry],
+        order_notional_usdt: Decimal,
+        symbol_filters: HashMap<(String, MarketKind), SymbolFilter>,
+    ) -> Self {
         let mut strategies: HashMap<String, Box<dyn BotStrategy>> = HashMap::new();
         strategies.insert(
             "trend_momentum".into(),
@@ -73,13 +87,17 @@ impl StrategyRouter {
 
         let mut pair_assignments = HashMap::new();
         for entry in universe {
-            pair_assignments.insert(entry.symbol.to_uppercase(), entry.strategies.clone());
+            pair_assignments.insert(
+                (entry.symbol.to_uppercase(), entry.market),
+                entry.strategies.clone(),
+            );
         }
 
         Self {
             id: StrategyId::new("router"),
             strategies,
             pair_assignments,
+            symbol_filters,
         }
     }
 
@@ -88,14 +106,29 @@ impl StrategyRouter {
         instrument: &InstrumentState<BotInstrumentData>,
     ) -> Vec<SignalOrder> {
         let sym = instrument.instrument.name_exchange.name().to_uppercase();
-        let Some(assigned) = self.pair_assignments.get(&sym) else {
+        let market = market_from_kind(&instrument.instrument.kind);
+        let key = (sym, market);
+        let Some(assigned) = self.pair_assignments.get(&key) else {
             return Vec::new();
         };
 
+        let filter = self.symbol_filters.get(&key).copied();
         let mut signals = Vec::new();
         for name in assigned {
             if let Some(strat) = self.strategies.get(name) {
-                signals.extend(strat.evaluate(instrument));
+                for mut sig in strat.evaluate(instrument) {
+                    if let Some(f) = filter {
+                        sig.price = f.round_price(sig.price);
+                        sig.quantity = f.floor_qty(sig.quantity);
+                        if sig.quantity <= Decimal::ZERO
+                            || sig.price <= Decimal::ZERO
+                            || sig.price * sig.quantity < f.min_notional
+                        {
+                            continue;
+                        }
+                    }
+                    signals.push(sig);
+                }
             }
         }
         signals
@@ -211,7 +244,7 @@ mod tests {
             market: MarketKind::Spot,
             strategies: vec!["grid".into()],
         }];
-        let router = StrategyRouter::new(&universe, dec!(50));
+        let router = StrategyRouter::new(&universe, dec!(50), HashMap::new());
 
         let instruments = IndexedInstruments::new([Instrument::new(
             ExchangeId::BinanceSpot,
@@ -235,5 +268,80 @@ mod tests {
         let signals = router.evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)));
         assert!(!signals.is_empty());
         assert!(signals.iter().all(|s| s.strategy_id == StrategyId::new("grid")));
+    }
+
+    #[test]
+    fn test_router_separates_spot_and_futures_for_same_symbol() {
+        use barter_instrument::instrument::kind::perpetual::PerpetualContract;
+
+        let universe = vec![
+            PairEntry {
+                symbol: "BTCUSDT".into(),
+                market: MarketKind::Spot,
+                strategies: vec!["smart_dca".into()],
+            },
+            PairEntry {
+                symbol: "BTCUSDT".into(),
+                market: MarketKind::Futures,
+                strategies: vec!["grid".into()],
+            },
+        ];
+        let router = StrategyRouter::new(&universe, dec!(50), HashMap::new());
+
+        let usdt = Asset::new_from_exchange("usdt");
+        let instruments = IndexedInstruments::new([
+            Instrument::new(
+                ExchangeId::BinanceSpot,
+                InstrumentNameInternal::new("binance_spot_btc_usdt"),
+                InstrumentNameExchange::new("BTCUSDT"),
+                Underlying::new(Asset::new_from_exchange("btc"), usdt.clone()),
+                InstrumentQuoteAsset::UnderlyingQuote,
+                InstrumentKind::Spot,
+                None,
+            ),
+            Instrument::new(
+                ExchangeId::BinanceFuturesUsd,
+                InstrumentNameInternal::new("binance_futures_usd_btc_usdt"),
+                InstrumentNameExchange::new("BTCUSDT"),
+                Underlying::new(Asset::new_from_exchange("btc"), usdt.clone()),
+                InstrumentQuoteAsset::UnderlyingQuote,
+                InstrumentKind::Perpetual(PerpetualContract {
+                    contract_size: dec!(1),
+                    settlement_asset: usdt,
+                }),
+                None,
+            ),
+        ]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+
+        for idx in [0, 1] {
+            state
+                .instruments
+                .instrument_index_mut(&InstrumentIndex(idx))
+                .data
+                .candles
+                .update(Utc::now(), dec!(50000), dec!(1));
+        }
+
+        let mut spot_idx = None;
+        let mut fut_idx = None;
+        for inst in state.instruments.instruments(&InstrumentFilter::None) {
+            match inst.instrument.kind {
+                InstrumentKind::Perpetual(_) => fut_idx = Some(inst.key),
+                _ => spot_idx = Some(inst.key),
+            }
+        }
+        let spot_idx = spot_idx.unwrap();
+        let fut_idx = fut_idx.unwrap();
+
+        let spot_sigs = router.evaluate_instrument(state.instruments.instrument_index(&spot_idx));
+        let fut_sigs = router.evaluate_instrument(state.instruments.instrument_index(&fut_idx));
+        assert!(spot_sigs.iter().all(|s| s.strategy_id == StrategyId::new("smart_dca")));
+        assert!(fut_sigs.iter().all(|s| s.strategy_id == StrategyId::new("grid")));
+        assert!(!spot_sigs.is_empty());
+        assert!(!fut_sigs.is_empty());
     }
 }

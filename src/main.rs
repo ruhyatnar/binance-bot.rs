@@ -13,7 +13,11 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if matches!(args.peek().map(String::as_str), Some("setup" | "keygen")) {
+        return binance_bot::setup::run_setup_wizard().await;
+    }
+
     let mut config_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--config" {

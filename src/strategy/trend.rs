@@ -60,6 +60,10 @@ impl BotStrategy for TrendMomentumStrategy {
             return Vec::new();
         }
 
+        let is_spot = matches!(
+            instrument.instrument.kind,
+            barter_instrument::instrument::kind::InstrumentKind::Spot
+        );
         let pos_side = instrument.position.current.as_ref().map(|p| p.side);
         if fast_ema > slow_ema && rsi < Decimal::from(75) && pos_side != Some(barter_instrument::Side::Buy) {
             return vec![SignalOrder {
@@ -71,10 +75,20 @@ impl BotStrategy for TrendMomentumStrategy {
             }];
         }
         if fast_ema < slow_ema && rsi > Decimal::from(25) && pos_side != Some(barter_instrument::Side::Sell) {
+            let sell_qty = if is_spot {
+                match &instrument.position.current {
+                    Some(pos) if pos.side == barter_instrument::Side::Buy && pos.quantity_abs > Decimal::ZERO => {
+                        pos.quantity_abs
+                    }
+                    _ => return Vec::new(),
+                }
+            } else {
+                qty
+            };
             return vec![SignalOrder {
                 side: barter_instrument::Side::Sell,
                 price,
-                quantity: qty,
+                quantity: sell_qty,
                 kind: barter_execution::order::OrderKind::Market,
                 strategy_id: self.id(),
             }];
@@ -150,5 +164,30 @@ mod tests {
         let signals = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].side, Side::Buy);
+    }
+
+    #[test]
+    fn test_trend_momentum_does_not_short_sell_on_spot_without_position() {
+        let instruments = test_instruments();
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let inst = state.instruments.instrument_index_mut(&InstrumentIndex(0));
+        let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        // Rising then falling so EMA(9) < EMA(21) with RSI > 25
+        for i in 0..25 {
+            let price = if i < 18 {
+                dec!(100) + Decimal::from(i)
+            } else {
+                dec!(115) - Decimal::from((i - 17) * 2)
+            };
+            inst.data
+                .candles
+                .update(base + chrono::Duration::seconds(i * 60), price, dec!(10));
+        }
+        let strat = TrendMomentumStrategy::new(9, 21, 14, dec!(50));
+        let signals = strat.evaluate(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert!(signals.is_empty());
     }
 }

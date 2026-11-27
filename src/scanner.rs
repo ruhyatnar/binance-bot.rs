@@ -1,4 +1,5 @@
 use crate::config::{BotConfig, MarketKind, PairEntry, ScannerConfig};
+use crate::market_data::Candle;
 use anyhow::Result;
 use barter_instrument::{
     Underlying,
@@ -13,21 +14,54 @@ use barter_instrument::{
     },
 };
 use binance_sdk::{
-    config::ConfigurationRestApi,
+    config::{ConfigurationRestApi, ConfigurationWebsocketApi},
     derivatives_trading_usds_futures::{
         DerivativesTradingUsdsFuturesRestApi,
         rest_api::{
-            Ticker24hrPriceChangeStatisticsParams, Ticker24hrPriceChangeStatisticsResponse,
+            KlineCandlestickDataIntervalEnum, KlineCandlestickDataItemInner,
+            KlineCandlestickDataParams, Ticker24hrPriceChangeStatisticsParams,
+            Ticker24hrPriceChangeStatisticsResponse,
         },
     },
     spot::{
-        SpotRestApi,
-        rest_api::{Ticker24hrParams, Ticker24hrResponse},
+        SpotRestApi, SpotWsApi,
+        rest_api::{
+            ExchangeInfoParams, KlinesIntervalEnum, KlinesItemInner, KlinesParams,
+            MyFiltersResponseSymbolFiltersInner, Ticker24hrParams, Ticker24hrResponse,
+        },
+        websocket_api as spot_ws,
     },
 };
+use chrono::DateTime;
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolFilter {
+    pub tick_size: Decimal,
+    pub step_size: Decimal,
+    pub min_notional: Decimal,
+}
+
+impl SymbolFilter {
+    pub fn round_price(&self, price: Decimal) -> Decimal {
+        if self.tick_size <= Decimal::ZERO {
+            return price.round_dp(4);
+        }
+        ((price / self.tick_size).round() * self.tick_size).normalize()
+    }
+
+    pub fn floor_qty(&self, qty: Decimal) -> Decimal {
+        if self.step_size <= Decimal::ZERO {
+            return qty.round_dp(6);
+        }
+        ((qty / self.step_size).floor() * self.step_size).normalize()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickerSummary {
@@ -106,11 +140,33 @@ pub fn merge_universe(
 
 pub struct BinanceScanner {
     pub testnet: bool,
+    spot_ws: Arc<Mutex<Option<spot_ws::WebsocketApi>>>,
 }
 
 impl BinanceScanner {
     pub fn new(testnet: bool) -> Result<Self> {
-        Ok(Self { testnet })
+        Ok(Self {
+            testnet,
+            spot_ws: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    async fn get_spot_ws(&self) -> Result<spot_ws::WebsocketApi> {
+        let mut guard = self.spot_ws.lock().await;
+        if let Some(conn) = guard.as_ref() {
+            if conn.is_connected().await {
+                return Ok(conn.clone());
+            }
+        }
+        let conf = ConfigurationWebsocketApi::builder().build()?;
+        let handle = if self.testnet {
+            SpotWsApi::testnet(conf)
+        } else {
+            SpotWsApi::production(conf)
+        };
+        let conn = handle.connect().await?;
+        *guard = Some(conn.clone());
+        Ok(conn)
     }
 
     pub async fn scan_universe(
@@ -126,29 +182,64 @@ impl BinanceScanner {
         let mut tickers = Vec::new();
 
         if cfg.scanner.markets.contains(&MarketKind::Spot) {
-            let client = if self.testnet {
-                SpotRestApi::testnet(rest_conf.clone())
-            } else {
-                SpotRestApi::production(rest_conf.clone())
-            };
-            if let Ok(resp) = client.ticker24hr(Ticker24hrParams::default()).await {
-                if let Ok(Ticker24hrResponse::Ticker24hrResponse2(items)) = resp.data().await {
-                    for item in items {
-                        if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                            (item.symbol, item.quote_volume, item.price_change_percent)
-                        {
-                            if let (Ok(vol), Ok(chg)) =
-                                (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+            let mut ws_loaded = false;
+            if let Ok(ws) = self.get_spot_ws().await {
+                if let Ok(resp) = ws.ticker24hr(spot_ws::Ticker24hrParams::default()).await {
+                    if let Ok(spot_ws::Ticker24hrResponse::Ticker24hrResponse2(body)) = resp.data()
+                    {
+                        for item in body.result.unwrap_or_default() {
+                            if let (Some(sym), Some(vol_s), Some(chg_s)) =
+                                (item.symbol, item.quote_volume, item.price_change_percent)
                             {
-                                tickers.push(TickerSummary {
-                                    symbol: sym,
-                                    market: MarketKind::Spot,
-                                    quote_volume_usdt: vol,
-                                    price_change_pct: chg,
-                                });
+                                if let (Ok(vol), Ok(chg)) =
+                                    (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+                                {
+                                    tickers.push(TickerSummary {
+                                        symbol: sym,
+                                        market: MarketKind::Spot,
+                                        quote_volume_usdt: vol,
+                                        price_change_pct: chg,
+                                    });
+                                }
                             }
                         }
+                        ws_loaded = true;
                     }
+                }
+                if !ws_loaded {
+                    warn!("Spot WS ticker24hr failed, falling back to REST");
+                }
+            }
+            if !ws_loaded {
+                let client = if self.testnet {
+                    SpotRestApi::testnet(rest_conf.clone())
+                } else {
+                    SpotRestApi::production(rest_conf.clone())
+                };
+                match client.ticker24hr(Ticker24hrParams::default()).await {
+                    Ok(resp) => match resp.data().await {
+                        Ok(Ticker24hrResponse::Ticker24hrResponse2(items)) => {
+                            for item in items {
+                                if let (Some(sym), Some(vol_s), Some(chg_s)) =
+                                    (item.symbol, item.quote_volume, item.price_change_percent)
+                                {
+                                    if let (Ok(vol), Ok(chg)) =
+                                        (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+                                    {
+                                        tickers.push(TickerSummary {
+                                            symbol: sym,
+                                            market: MarketKind::Spot,
+                                            quote_volume_usdt: vol,
+                                            price_change_pct: chg,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!(?err, "failed to parse spot 24h tickers"),
+                    },
+                    Err(err) => warn!(?err, "failed to fetch spot 24h tickers"),
                 }
             }
         }
@@ -159,35 +250,39 @@ impl BinanceScanner {
             } else {
                 DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
             };
-            if let Ok(resp) = client
+            match client
                 .ticker24hr_price_change_statistics(
                     Ticker24hrPriceChangeStatisticsParams::default(),
                 )
                 .await
             {
-                if let Ok(
-                    Ticker24hrPriceChangeStatisticsResponse::Ticker24hrPriceChangeStatisticsResponse2(
-                        items,
-                    ),
-                ) = resp.data().await
-                {
-                    for item in items {
-                        if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                            (item.symbol, item.quote_volume, item.price_change_percent)
-                        {
-                            if let (Ok(vol), Ok(chg)) =
-                                (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+                Ok(resp) => match resp.data().await {
+                    Ok(
+                        Ticker24hrPriceChangeStatisticsResponse::Ticker24hrPriceChangeStatisticsResponse2(
+                            items,
+                        ),
+                    ) => {
+                        for item in items {
+                            if let (Some(sym), Some(vol_s), Some(chg_s)) =
+                                (item.symbol, item.quote_volume, item.price_change_percent)
                             {
-                                tickers.push(TickerSummary {
-                                    symbol: sym,
-                                    market: MarketKind::Futures,
-                                    quote_volume_usdt: vol,
-                                    price_change_pct: chg,
-                                });
+                                if let (Ok(vol), Ok(chg)) =
+                                    (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
+                                {
+                                    tickers.push(TickerSummary {
+                                        symbol: sym,
+                                        market: MarketKind::Futures,
+                                        quote_volume_usdt: vol,
+                                        price_change_pct: chg,
+                                    });
+                                }
                             }
                         }
                     }
-                }
+                    Ok(_) => {}
+                    Err(err) => warn!(?err, "failed to parse futures 24h tickers"),
+                },
+                Err(err) => warn!(?err, "failed to fetch futures 24h tickers"),
             }
         }
 
@@ -242,6 +337,378 @@ impl BinanceScanner {
 
         Ok(IndexedInstruments::new(instruments))
     }
+
+    pub async fn fetch_symbol_filters(
+        &self,
+        universe: &[PairEntry],
+    ) -> HashMap<(String, MarketKind), SymbolFilter> {
+        let mut out = HashMap::new();
+        let Ok(rest_conf) = ConfigurationRestApi::builder().build() else {
+            return out;
+        };
+
+        let spot_wanted: HashSet<String> = universe
+            .iter()
+            .filter(|p| p.market == MarketKind::Spot)
+            .map(|p| p.symbol.to_uppercase())
+            .collect();
+        if !spot_wanted.is_empty() {
+            let mut ws_loaded = false;
+            if let Ok(ws) = self.get_spot_ws().await {
+                if let Ok(resp) = ws.exchange_info(spot_ws::ExchangeInfoParams::default()).await {
+                    if let Ok(info) = resp.data() {
+                        for sym_info in info.symbols.unwrap_or_default() {
+                            let Some(sym) = sym_info.symbol.map(|s| s.to_uppercase()) else {
+                                continue;
+                            };
+                            if !spot_wanted.contains(&sym) {
+                                continue;
+                            }
+                            let mut filter = SymbolFilter {
+                                tick_size: Decimal::ZERO,
+                                step_size: Decimal::ZERO,
+                                min_notional: Decimal::ZERO,
+                            };
+                            for f in sym_info.filters.unwrap_or_default() {
+                                match f {
+                                    spot_ws::SymbolFilters::PriceFilter(pf) => {
+                                        if let Some(ts) = pf
+                                            .tick_size
+                                            .as_deref()
+                                            .and_then(|s| Decimal::from_str(s).ok())
+                                        {
+                                            filter.tick_size = ts;
+                                        }
+                                    }
+                                    spot_ws::SymbolFilters::LotSize(ls) => {
+                                        if let Some(ss) = ls
+                                            .step_size
+                                            .as_deref()
+                                            .and_then(|s| Decimal::from_str(s).ok())
+                                        {
+                                            filter.step_size = ss;
+                                        }
+                                    }
+                                    spot_ws::SymbolFilters::MinNotional(mn) => {
+                                        if let Some(v) = mn
+                                            .min_notional
+                                            .as_deref()
+                                            .and_then(|s| Decimal::from_str(s).ok())
+                                        {
+                                            filter.min_notional = v;
+                                        }
+                                    }
+                                    spot_ws::SymbolFilters::Notional(n) => {
+                                        if let Some(v) = n
+                                            .min_notional
+                                            .as_deref()
+                                            .and_then(|s| Decimal::from_str(s).ok())
+                                        {
+                                            filter.min_notional = v;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            out.insert((sym, MarketKind::Spot), filter);
+                        }
+                        ws_loaded = true;
+                    }
+                }
+                if !ws_loaded {
+                    warn!("Spot WS exchange_info failed, falling back to REST");
+                }
+            }
+            if !ws_loaded {
+                let client = if self.testnet {
+                    SpotRestApi::testnet(rest_conf.clone())
+                } else {
+                    SpotRestApi::production(rest_conf.clone())
+                };
+                match client.exchange_info(ExchangeInfoParams::default()).await {
+                    Ok(resp) => match resp.data().await {
+                        Ok(info) => {
+                            for sym_info in info.symbols.unwrap_or_default() {
+                                let Some(sym) = sym_info.symbol.map(|s| s.to_uppercase()) else {
+                                    continue;
+                                };
+                                if !spot_wanted.contains(&sym) {
+                                    continue;
+                                }
+                                let mut filter = SymbolFilter {
+                                    tick_size: Decimal::ZERO,
+                                    step_size: Decimal::ZERO,
+                                    min_notional: Decimal::ZERO,
+                                };
+                                for f in sym_info.filters.unwrap_or_default() {
+                                    match f {
+                                        MyFiltersResponseSymbolFiltersInner::PriceFilter(pf) => {
+                                            if let Some(ts) = pf.tick_size.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                                filter.tick_size = ts;
+                                            }
+                                        }
+                                        MyFiltersResponseSymbolFiltersInner::LotSize(ls) => {
+                                            if let Some(ss) = ls.step_size.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                                filter.step_size = ss;
+                                            }
+                                        }
+                                        MyFiltersResponseSymbolFiltersInner::MinNotional(mn) => {
+                                            if let Some(v) = mn.min_notional.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                                filter.min_notional = v;
+                                            }
+                                        }
+                                        MyFiltersResponseSymbolFiltersInner::Notional(n) => {
+                                            if let Some(v) = n.min_notional.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                                filter.min_notional = v;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                out.insert((sym, MarketKind::Spot), filter);
+                            }
+                        }
+                        Err(err) => warn!(?err, "failed to parse spot exchange_info"),
+                    },
+                    Err(err) => warn!(?err, "failed to fetch spot exchange_info"),
+                }
+            }
+        }
+
+        let fut_wanted: HashSet<String> = universe
+            .iter()
+            .filter(|p| p.market == MarketKind::Futures)
+            .map(|p| p.symbol.to_uppercase())
+            .collect();
+        if !fut_wanted.is_empty() {
+            let client = if self.testnet {
+                DerivativesTradingUsdsFuturesRestApi::testnet(rest_conf)
+            } else {
+                DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
+            };
+            match client.exchange_information().await {
+                Ok(resp) => match resp.data().await {
+                    Ok(info) => {
+                        for sym_info in info.symbols.unwrap_or_default() {
+                            let Some(sym) = sym_info.symbol.map(|s| s.to_uppercase()) else {
+                                continue;
+                            };
+                            if !fut_wanted.contains(&sym) {
+                                continue;
+                            }
+                            let mut filter = SymbolFilter {
+                                tick_size: Decimal::ZERO,
+                                step_size: Decimal::ZERO,
+                                min_notional: Decimal::ZERO,
+                            };
+                            for f in sym_info.filters.unwrap_or_default() {
+                                match f.filter_type.as_deref() {
+                                    Some("PRICE_FILTER") => {
+                                        if let Some(ts) = f.tick_size.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                            filter.tick_size = ts;
+                                        }
+                                    }
+                                    Some("LOT_SIZE") => {
+                                        if let Some(ss) = f.step_size.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                            filter.step_size = ss;
+                                        }
+                                    }
+                                    Some("MIN_NOTIONAL") => {
+                                        if let Some(v) = f.notional.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                                            filter.min_notional = v;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            out.insert((sym, MarketKind::Futures), filter);
+                        }
+                    }
+                    Err(err) => warn!(?err, "failed to parse futures exchange_information"),
+                },
+                Err(err) => warn!(?err, "failed to fetch futures exchange_information"),
+            }
+        }
+
+        out
+    }
+
+    pub async fn fetch_recent_klines(
+        &self,
+        symbol: &str,
+        market: MarketKind,
+        interval_secs: u64,
+        limit: i32,
+    ) -> Vec<Candle> {
+        let Ok(rest_conf) = ConfigurationRestApi::builder().build() else {
+            return Vec::new();
+        };
+        let sym = symbol.to_uppercase();
+
+        match market {
+            MarketKind::Spot => {
+                if let Ok(ws) = self.get_spot_ws().await {
+                    let ws_interval = if interval_secs >= 3600 {
+                        spot_ws::KlinesIntervalEnum::Interval1h
+                    } else if interval_secs >= 900 {
+                        spot_ws::KlinesIntervalEnum::Interval15m
+                    } else if interval_secs >= 300 {
+                        spot_ws::KlinesIntervalEnum::Interval5m
+                    } else {
+                        spot_ws::KlinesIntervalEnum::Interval1m
+                    };
+                    if let Ok(params) = spot_ws::KlinesParams::builder(sym.clone(), ws_interval)
+                        .limit(limit)
+                        .build()
+                    {
+                        if let Ok(resp) = ws.klines(params).await {
+                            if let Ok(rows) = resp.data() {
+                                return rows
+                                    .into_iter()
+                                    .filter_map(|row| parse_spot_ws_kline(&row))
+                                    .collect();
+                            }
+                        }
+                    }
+                    warn!(symbol = %sym, "Spot WS klines failed, falling back to REST");
+                }
+                let interval = if interval_secs >= 3600 {
+                    KlinesIntervalEnum::Interval1h
+                } else if interval_secs >= 900 {
+                    KlinesIntervalEnum::Interval15m
+                } else if interval_secs >= 300 {
+                    KlinesIntervalEnum::Interval5m
+                } else {
+                    KlinesIntervalEnum::Interval1m
+                };
+                let client = if self.testnet {
+                    SpotRestApi::testnet(rest_conf)
+                } else {
+                    SpotRestApi::production(rest_conf)
+                };
+                let Ok(params) = KlinesParams::builder(sym, interval).limit(limit).build() else {
+                    return Vec::new();
+                };
+                match client.klines(params).await {
+                    Ok(resp) => match resp.data().await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .filter_map(|row| parse_spot_kline(&row))
+                            .collect(),
+                        Err(err) => {
+                            warn!(?err, "failed to parse spot klines");
+                            Vec::new()
+                        }
+                    },
+                    Err(err) => {
+                        warn!(?err, "failed to fetch spot klines");
+                        Vec::new()
+                    }
+                }
+            }
+            MarketKind::Futures => {
+                let interval = if interval_secs >= 3600 {
+                    KlineCandlestickDataIntervalEnum::Interval1h
+                } else if interval_secs >= 900 {
+                    KlineCandlestickDataIntervalEnum::Interval15m
+                } else if interval_secs >= 300 {
+                    KlineCandlestickDataIntervalEnum::Interval5m
+                } else {
+                    KlineCandlestickDataIntervalEnum::Interval1m
+                };
+                let client = if self.testnet {
+                    DerivativesTradingUsdsFuturesRestApi::testnet(rest_conf)
+                } else {
+                    DerivativesTradingUsdsFuturesRestApi::production(rest_conf)
+                };
+                let Ok(params) = KlineCandlestickDataParams::builder(sym, interval)
+                    .limit(i64::from(limit))
+                    .build()
+                else {
+                    return Vec::new();
+                };
+                match client.kline_candlestick_data(params).await {
+                    Ok(resp) => match resp.data().await {
+                        Ok(rows) => rows
+                            .into_iter()
+                            .filter_map(|row| parse_futures_kline(&row))
+                            .collect(),
+                        Err(err) => {
+                            warn!(?err, "failed to parse futures klines");
+                            Vec::new()
+                        }
+                    },
+                    Err(err) => {
+                        warn!(?err, "failed to fetch futures klines");
+                        Vec::new()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_spot_kline(row: &[KlinesItemInner]) -> Option<Candle> {
+    let open_ms = match row.first()? {
+        KlinesItemInner::Integer(ms) => *ms,
+        _ => return None,
+    };
+    let dec_at = |idx: usize| -> Option<Decimal> {
+        match row.get(idx)? {
+            KlinesItemInner::String(s) => Decimal::from_str(s).ok(),
+            _ => None,
+        }
+    };
+    Some(Candle {
+        open_time: DateTime::from_timestamp_millis(open_ms)?,
+        open: dec_at(1)?,
+        high: dec_at(2)?,
+        low: dec_at(3)?,
+        close: dec_at(4)?,
+        volume: dec_at(5)?,
+    })
+}
+
+fn parse_spot_ws_kline(row: &[spot_ws::KlinesResponseResultInnerInner]) -> Option<Candle> {
+    let open_ms = match row.first()? {
+        spot_ws::KlinesResponseResultInnerInner::Integer(ms) => *ms,
+        _ => return None,
+    };
+    let dec_at = |idx: usize| -> Option<Decimal> {
+        match row.get(idx)? {
+            spot_ws::KlinesResponseResultInnerInner::String(s) => Decimal::from_str(s).ok(),
+            _ => None,
+        }
+    };
+    Some(Candle {
+        open_time: DateTime::from_timestamp_millis(open_ms)?,
+        open: dec_at(1)?,
+        high: dec_at(2)?,
+        low: dec_at(3)?,
+        close: dec_at(4)?,
+        volume: dec_at(5)?,
+    })
+}
+
+fn parse_futures_kline(row: &[KlineCandlestickDataItemInner]) -> Option<Candle> {
+    let open_ms = match row.first()? {
+        KlineCandlestickDataItemInner::Integer(ms) => *ms,
+        _ => return None,
+    };
+    let dec_at = |idx: usize| -> Option<Decimal> {
+        match row.get(idx)? {
+            KlineCandlestickDataItemInner::String(s) => Decimal::from_str(s).ok(),
+            _ => None,
+        }
+    };
+    Some(Candle {
+        open_time: DateTime::from_timestamp_millis(open_ms)?,
+        open: dec_at(1)?,
+        high: dec_at(2)?,
+        low: dec_at(3)?,
+        close: dec_at(4)?,
+        volume: dec_at(5)?,
+    })
 }
 
 #[cfg(test)]
@@ -348,5 +815,16 @@ mod tests {
         assert_eq!(btc.strategies, vec!["grid".to_string(), "trend_momentum".to_string()]);
         assert!(merged.iter().any(|p| p.symbol == "OLDTRENDUSDT"));
         assert!(merged.iter().any(|p| p.symbol == "SOLUSDT"));
+    }
+
+    #[test]
+    fn test_symbol_filter_rounds_price_and_floors_qty() {
+        let filter = SymbolFilter {
+            tick_size: dec!(0.01),
+            step_size: dec!(0.001),
+            min_notional: dec!(10),
+        };
+        assert_eq!(filter.round_price(dec!(123.456)), dec!(123.46));
+        assert_eq!(filter.floor_qty(dec!(1.2349)), dec!(1.234));
     }
 }

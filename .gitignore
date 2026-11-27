@@ -1,6 +1,8 @@
 /target/
 .env
 config.toml
+/keys/
+*.pem
 vendors/
 .codegraph/
 graphify-out/

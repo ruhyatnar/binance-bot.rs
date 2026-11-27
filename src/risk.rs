@@ -5,15 +5,70 @@ use barter::engine::state::global::DefaultGlobalData;
 use barter::risk::{RiskApproved, RiskManager, RiskRefused};
 use barter_execution::order::request::{OrderRequestCancel, OrderRequestOpen};
 use barter_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
+use chrono::{NaiveDate, Utc};
+use rust_decimal::Decimal;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BotRiskManager {
     pub config: RiskConfig,
+    daily_peak_usdt: Mutex<(NaiveDate, Decimal)>,
+}
+
+impl Clone for BotRiskManager {
+    fn clone(&self) -> Self {
+        let peak = *self.daily_peak_usdt.lock().unwrap();
+        Self {
+            config: self.config.clone(),
+            daily_peak_usdt: Mutex::new(peak),
+        }
+    }
 }
 
 impl BotRiskManager {
     pub fn new(config: RiskConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            daily_peak_usdt: Mutex::new((Utc::now().date_naive(), Decimal::ZERO)),
+        }
+    }
+
+    fn usdt_equity(&self, state: &EngineState<DefaultGlobalData, BotInstrumentData>) -> Decimal {
+        state
+            .assets
+            .assets()
+            .filter(|a| a.asset.name_internal.name().eq_ignore_ascii_case("usdt"))
+            .filter_map(|a| a.balance.as_ref().map(|b| b.value.total))
+            .sum()
+    }
+
+    fn is_daily_drawdown_breached(
+        &self,
+        state: &EngineState<DefaultGlobalData, BotInstrumentData>,
+    ) -> bool {
+        if self.config.max_daily_drawdown_pct <= Decimal::ZERO {
+            return false;
+        }
+        let current = self.usdt_equity(state);
+        if current <= Decimal::ZERO {
+            return false;
+        }
+        let today = Utc::now().date_naive();
+        let mut guard = self.daily_peak_usdt.lock().unwrap();
+        if guard.0 != today {
+            *guard = (today, current);
+            return false;
+        }
+        if current > guard.1 {
+            guard.1 = current;
+        }
+        let peak = guard.1;
+        if peak <= Decimal::ZERO {
+            return false;
+        }
+        let drawdown_pct = (peak - current) * Decimal::from(100) / peak;
+        drawdown_pct >= self.config.max_daily_drawdown_pct
     }
 }
 
@@ -34,12 +89,15 @@ impl RiskManager for BotRiskManager {
         let approved_cancels: Vec<_> = cancels.into_iter().map(RiskApproved).collect();
         let refused_cancels = Vec::<RiskRefused<OrderRequestCancel<ExchangeIndex, InstrumentIndex>>>::new();
 
+        let drawdown_breached = self.is_daily_drawdown_breached(state);
         let mut open_positions = state
             .instruments
             .instruments(&barter::engine::state::instrument::filter::InstrumentFilter::None)
             .filter(|inst| inst.position.current.is_some())
             .count();
 
+        let mut pending_notional: HashMap<InstrumentIndex, Decimal> = HashMap::new();
+        let mut pending_new_positions: HashSet<InstrumentIndex> = HashSet::new();
         let mut approved_opens = Vec::new();
         let mut refused_opens = Vec::new();
 
@@ -53,6 +111,17 @@ impl RiskManager for BotRiskManager {
                     approved_opens.push(RiskApproved(open));
                     continue;
                 }
+            }
+
+            if drawdown_breached {
+                refused_opens.push(RiskRefused::new(
+                    open,
+                    format!(
+                        "daily drawdown limit {}% reached",
+                        self.config.max_daily_drawdown_pct
+                    ),
+                ));
+                continue;
             }
 
             if order_notional > self.config.max_order_notional_usdt {
@@ -70,21 +139,27 @@ impl RiskManager for BotRiskManager {
                 .position
                 .current
                 .as_ref()
-                .map(|p| p.price_entry_average * p.quantity_abs_max)
+                .map(|p| p.price_entry_average * p.quantity_abs)
                 .unwrap_or_default();
-            if existing_notional + order_notional > self.config.max_position_notional_usdt {
+            let batch_notional = pending_notional
+                .get(&open.key.instrument)
+                .copied()
+                .unwrap_or_default();
+            if existing_notional + batch_notional + order_notional > self.config.max_position_notional_usdt {
                 refused_opens.push(RiskRefused::new(
                     open,
                     format!(
                         "projected position notional {} exceeds max {}",
-                        existing_notional + order_notional,
+                        existing_notional + batch_notional + order_notional,
                         self.config.max_position_notional_usdt
                     ),
                 ));
                 continue;
             }
 
-            if inst_state.position.current.is_none() {
+            if inst_state.position.current.is_none()
+                && !pending_new_positions.contains(&open.key.instrument)
+            {
                 if open_positions >= self.config.max_open_positions {
                     refused_opens.push(RiskRefused::new(
                         open,
@@ -96,8 +171,10 @@ impl RiskManager for BotRiskManager {
                     continue;
                 }
                 open_positions += 1;
+                pending_new_positions.insert(open.key.instrument);
             }
 
+            *pending_notional.entry(open.key.instrument).or_default() += order_notional;
             approved_opens.push(RiskApproved(open));
         }
 
@@ -269,5 +346,96 @@ mod tests {
         assert_eq!(acc_o.into_iter().count(), 1);
         assert_eq!(ref_c.into_iter().count(), 0);
         assert_eq!(ref_o.into_iter().count(), 0);
+    }
+
+    #[test]
+    fn test_enforces_batch_notional_and_uses_quantity_abs_after_partial_close() {
+        let instruments = sample_instruments();
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        // Open 2 @ 100 (=200), then close 1.5 @ 100 => quantity_abs=0.5 (notional 50), quantity_abs_max=2
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .position
+            .update_from_trade(&Trade {
+                id: TradeId::new("t1"),
+                order_id: barter_execution::order::id::OrderId::new("o1"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("test"),
+                time_exchange: Utc::now(),
+                side: Side::Buy,
+                price: dec!(100),
+                quantity: dec!(2),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .position
+            .update_from_trade(&Trade {
+                id: TradeId::new("t2"),
+                order_id: barter_execution::order::id::OrderId::new("o2"),
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("test"),
+                time_exchange: Utc::now(),
+                side: Side::Sell,
+                price: dec!(100),
+                quantity: dec!(1.5),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+
+        let risk = default_risk(); // max_order=100, max_pos=200
+        // Three 80-USDT orders in one tick: existing 50 + 80 = 130 (ok), +80 = 210 (>200, refused), +80 refused
+        let opens = [
+            make_open(0, Side::Buy, dec!(80), dec!(1)),
+            make_open(0, Side::Buy, dec!(80), dec!(1)),
+            make_open(0, Side::Buy, dec!(80), dec!(1)),
+        ];
+        let (_, acc_o, _, ref_o) = risk.check(&state, std::iter::empty(), opens);
+        assert_eq!(acc_o.into_iter().count(), 1);
+        assert_eq!(ref_o.into_iter().count(), 2);
+    }
+
+    #[test]
+    fn test_daily_drawdown_blocks_new_opens() {
+        use barter::Timed;
+        use barter_execution::balance::Balance;
+
+        let instruments = sample_instruments();
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        let risk = default_risk(); // max_daily_drawdown_pct = 5%
+
+        // Set initial USDT balance to 1000
+        for (asset, asset_state) in state.assets.0.iter_mut() {
+            if asset.asset.name().eq_ignore_ascii_case("usdt") {
+                asset_state.balance = Some(Timed::new(Balance::new(dec!(1000), dec!(1000)), Utc::now()));
+            }
+        }
+        let (_, acc1, _, _) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(0, Side::Buy, dec!(50), dec!(1))],
+        );
+        assert_eq!(acc1.into_iter().count(), 1);
+
+        // Drop USDT balance by 6% to 940 -> new open must be refused
+        for (asset, asset_state) in state.assets.0.iter_mut() {
+            if asset.asset.name().eq_ignore_ascii_case("usdt") {
+                asset_state.balance = Some(Timed::new(Balance::new(dec!(940), dec!(940)), Utc::now()));
+            }
+        }
+        let (_, acc2, _, ref2) = risk.check(
+            &state,
+            std::iter::empty(),
+            [make_open(0, Side::Buy, dec!(50), dec!(1))],
+        );
+        assert_eq!(acc2.into_iter().count(), 0);
+        assert_eq!(ref2.into_iter().count(), 1);
     }
 }

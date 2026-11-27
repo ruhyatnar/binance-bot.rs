@@ -1,11 +1,8 @@
-use barter::{
-    Timed,
-    engine::{
-        Processor,
-        state::{
-            instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
-            order::in_flight_recorder::InFlightRequestRecorder,
-        },
+use barter::engine::{
+    Processor,
+    state::{
+        instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
+        order::in_flight_recorder::InFlightRequestRecorder,
     },
 };
 use barter_data::event::{DataKind, MarketEvent};
@@ -85,6 +82,18 @@ impl CandleAggregator {
         &self.candles
     }
 
+    pub fn push_candle(&mut self, candle: Candle) {
+        if let Some(last) = self.candles.back() {
+            if candle.open_time <= last.open_time {
+                return;
+            }
+        }
+        if self.candles.len() >= self.max_candles {
+            self.candles.pop_front();
+        }
+        self.candles.push_back(candle);
+    }
+
     pub fn last_price(&self) -> Option<Decimal> {
         self.candles.back().map(|c| c.close)
     }
@@ -112,25 +121,28 @@ impl CandleAggregator {
         if period == 0 || self.candles.len() <= period {
             return None;
         }
-        let closes: Vec<Decimal> = self.candles.iter().map(|c| c.close).collect();
+        let mut iter = self.candles.iter();
+        let mut prev = iter.next()?.close;
         let mut avg_gain = Decimal::ZERO;
         let mut avg_loss = Decimal::ZERO;
 
-        for i in 1..=period {
-            let diff = closes[i] - closes[i - 1];
+        for _ in 0..period {
+            let curr = iter.next()?.close;
+            let diff = curr - prev;
             if diff > Decimal::ZERO {
                 avg_gain += diff;
             } else {
                 avg_loss += -diff;
             }
+            prev = curr;
         }
         let p = Decimal::from(period);
         avg_gain /= p;
         avg_loss /= p;
 
         let p_minus_1 = Decimal::from(period - 1);
-        for i in (period + 1)..closes.len() {
-            let diff = closes[i] - closes[i - 1];
+        for candle in iter {
+            let diff = candle.close - prev;
             let (gain, loss) = if diff > Decimal::ZERO {
                 (diff, Decimal::ZERO)
             } else {
@@ -138,6 +150,7 @@ impl CandleAggregator {
             };
             avg_gain = (avg_gain * p_minus_1 + gain) / p;
             avg_loss = (avg_loss * p_minus_1 + loss) / p;
+            prev = candle.close;
         }
 
         if avg_loss.is_zero() {
@@ -218,9 +231,6 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
         self.market.record_in_flight_open(request);
     }
 }
-
-#[allow(dead_code)]
-fn _unused_timed(_: Timed<Decimal>) {}
 
 #[cfg(test)]
 mod tests {
