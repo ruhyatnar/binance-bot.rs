@@ -146,6 +146,7 @@ pub struct BinanceScanner {
     pub testnet: bool,
     spot_ws: Arc<Mutex<Option<spot_ws::WebsocketApi>>>,
     futures_ws: Arc<Mutex<Option<futures_ws::WebsocketApi>>>,
+    cached_filters: Arc<Mutex<HashMap<(String, MarketKind), SymbolFilter>>>,
 }
 
 impl BinanceScanner {
@@ -154,7 +155,20 @@ impl BinanceScanner {
             testnet,
             spot_ws: Arc::new(Mutex::new(None)),
             futures_ws: Arc::new(Mutex::new(None)),
+            cached_filters: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    async fn clear_spot_ws_if_transport(&self, msg: &str) {
+        if crate::execution::is_transport_error(msg) {
+            *self.spot_ws.lock().await = None;
+        }
+    }
+
+    async fn clear_futures_ws_if_transport(&self, msg: &str) {
+        if crate::execution::is_transport_error(msg) {
+            *self.futures_ws.lock().await = None;
+        }
     }
 
     async fn get_spot_ws(&self) -> Result<spot_ws::WebsocketApi> {
@@ -243,21 +257,25 @@ impl BinanceScanner {
         if cfg.scanner.markets.contains(&MarketKind::Spot) {
             let mut ws_loaded = false;
             if let Ok(ws) = self.get_spot_ws().await {
-                if let Ok(resp) = ws.ticker24hr(spot_ws::Ticker24hrParams::default()).await {
-                    if let Ok(spot_ws::Ticker24hrResponse::Ticker24hrResponse2(body)) = resp.data()
-                    {
-                        for item in body.result.unwrap_or_default() {
-                            if let Some(t) = parse_ticker_item(
-                                item.symbol,
-                                item.quote_volume,
-                                item.price_change_percent,
-                                MarketKind::Spot,
-                            ) {
-                                tickers.push(t);
+                match ws.ticker24hr(spot_ws::Ticker24hrParams::default()).await {
+                    Ok(resp) => match resp.data() {
+                        Ok(spot_ws::Ticker24hrResponse::Ticker24hrResponse2(body)) => {
+                            for item in body.result.unwrap_or_default() {
+                                if let Some(t) = parse_ticker_item(
+                                    item.symbol,
+                                    item.quote_volume,
+                                    item.price_change_percent,
+                                    MarketKind::Spot,
+                                ) {
+                                    tickers.push(t);
+                                }
                             }
+                            ws_loaded = true;
                         }
-                        ws_loaded = true;
-                    }
+                        Ok(_) => {}
+                        Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                    },
+                    Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
                 }
                 if !ws_loaded {
                     warn!("Spot WS ticker24hr failed, falling back to REST");
@@ -407,65 +425,69 @@ impl BinanceScanner {
         if !spot_wanted.is_empty() {
             let mut ws_loaded = false;
             if let Ok(ws) = self.get_spot_ws().await {
-                if let Ok(resp) = ws.exchange_info(spot_ws::ExchangeInfoParams::default()).await {
-                    if let Ok(info) = resp.data() {
-                        for sym_info in info.symbols.unwrap_or_default() {
-                            let Some(sym) = sym_info.symbol.map(|s| s.to_uppercase()) else {
-                                continue;
-                            };
-                            if !spot_wanted.contains(&sym) {
-                                continue;
-                            }
-                            let mut filter = SymbolFilter {
-                                tick_size: Decimal::ZERO,
-                                step_size: Decimal::ZERO,
-                                min_notional: Decimal::ZERO,
-                            };
-                            for f in sym_info.filters.unwrap_or_default() {
-                                match f {
-                                    spot_ws::SymbolFilters::PriceFilter(pf) => {
-                                        if let Some(ts) = pf
-                                            .tick_size
-                                            .as_deref()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                        {
-                                            filter.tick_size = ts;
-                                        }
-                                    }
-                                    spot_ws::SymbolFilters::LotSize(ls) => {
-                                        if let Some(ss) = ls
-                                            .step_size
-                                            .as_deref()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                        {
-                                            filter.step_size = ss;
-                                        }
-                                    }
-                                    spot_ws::SymbolFilters::MinNotional(mn) => {
-                                        if let Some(v) = mn
-                                            .min_notional
-                                            .as_deref()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                        {
-                                            filter.min_notional = v;
-                                        }
-                                    }
-                                    spot_ws::SymbolFilters::Notional(n) => {
-                                        if let Some(v) = n
-                                            .min_notional
-                                            .as_deref()
-                                            .and_then(|s| Decimal::from_str(s).ok())
-                                        {
-                                            filter.min_notional = v;
-                                        }
-                                    }
-                                    _ => {}
+                match ws.exchange_info(spot_ws::ExchangeInfoParams::default()).await {
+                    Ok(resp) => match resp.data() {
+                        Ok(info) => {
+                            for sym_info in info.symbols.unwrap_or_default() {
+                                let Some(sym) = sym_info.symbol.map(|s| s.to_uppercase()) else {
+                                    continue;
+                                };
+                                if !spot_wanted.contains(&sym) {
+                                    continue;
                                 }
+                                let mut filter = SymbolFilter {
+                                    tick_size: Decimal::ZERO,
+                                    step_size: Decimal::ZERO,
+                                    min_notional: Decimal::ZERO,
+                                };
+                                for f in sym_info.filters.unwrap_or_default() {
+                                    match f {
+                                        spot_ws::SymbolFilters::PriceFilter(pf) => {
+                                            if let Some(ts) = pf
+                                                .tick_size
+                                                .as_deref()
+                                                .and_then(|s| Decimal::from_str(s).ok())
+                                            {
+                                                filter.tick_size = ts;
+                                            }
+                                        }
+                                        spot_ws::SymbolFilters::LotSize(ls) => {
+                                            if let Some(ss) = ls
+                                                .step_size
+                                                .as_deref()
+                                                .and_then(|s| Decimal::from_str(s).ok())
+                                            {
+                                                filter.step_size = ss;
+                                            }
+                                        }
+                                        spot_ws::SymbolFilters::MinNotional(mn) => {
+                                            if let Some(v) = mn
+                                                .min_notional
+                                                .as_deref()
+                                                .and_then(|s| Decimal::from_str(s).ok())
+                                            {
+                                                filter.min_notional = v;
+                                            }
+                                        }
+                                        spot_ws::SymbolFilters::Notional(n) => {
+                                            if let Some(v) = n
+                                                .min_notional
+                                                .as_deref()
+                                                .and_then(|s| Decimal::from_str(s).ok())
+                                            {
+                                                filter.min_notional = v;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                out.insert((sym, MarketKind::Spot), filter);
                             }
-                            out.insert((sym, MarketKind::Spot), filter);
+                            ws_loaded = true;
                         }
-                        ws_loaded = true;
-                    }
+                        Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                    },
+                    Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
                 }
                 if !ws_loaded {
                     warn!("Spot WS exchange_info failed, falling back to REST");
@@ -582,6 +604,19 @@ impl BinanceScanner {
             }
         }
 
+        let mut cache = self.cached_filters.lock().await;
+        for (k, v) in &out {
+            cache.insert(k.clone(), *v);
+        }
+        for entry in universe {
+            let key = (entry.symbol.to_uppercase(), entry.market);
+            if !out.contains_key(&key) {
+                if let Some(cached) = cache.get(&key) {
+                    out.insert(key, *cached);
+                }
+            }
+        }
+
         out
     }
 
@@ -600,38 +635,44 @@ impl BinanceScanner {
         match market {
             MarketKind::Spot => {
                 if let Ok(ws) = self.get_spot_ws().await {
-                    let ws_interval = if interval_secs >= 3600 {
-                        spot_ws::KlinesIntervalEnum::Interval1h
-                    } else if interval_secs >= 900 {
-                        spot_ws::KlinesIntervalEnum::Interval15m
-                    } else if interval_secs >= 300 {
-                        spot_ws::KlinesIntervalEnum::Interval5m
-                    } else {
-                        spot_ws::KlinesIntervalEnum::Interval1m
+                    let ws_interval = match interval_secs {
+                        14400.. => spot_ws::KlinesIntervalEnum::Interval4h,
+                        7200..=14399 => spot_ws::KlinesIntervalEnum::Interval2h,
+                        3600..=7199 => spot_ws::KlinesIntervalEnum::Interval1h,
+                        1800..=3599 => spot_ws::KlinesIntervalEnum::Interval30m,
+                        900..=1799 => spot_ws::KlinesIntervalEnum::Interval15m,
+                        300..=899 => spot_ws::KlinesIntervalEnum::Interval5m,
+                        180..=299 => spot_ws::KlinesIntervalEnum::Interval3m,
+                        _ => spot_ws::KlinesIntervalEnum::Interval1m,
                     };
                     if let Ok(params) = spot_ws::KlinesParams::builder(sym.clone(), ws_interval)
                         .limit(limit)
                         .build()
                     {
-                        if let Ok(resp) = ws.klines(params).await {
-                            if let Ok(rows) = resp.data() {
-                                return rows
-                                    .into_iter()
-                                    .filter_map(|row| parse_spot_ws_kline(&row))
-                                    .collect();
-                            }
+                        match ws.klines(params).await {
+                            Ok(resp) => match resp.data() {
+                                Ok(rows) => {
+                                    return rows
+                                        .into_iter()
+                                        .filter_map(|row| parse_spot_ws_kline(&row))
+                                        .collect();
+                                }
+                                Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
+                            },
+                            Err(e) => self.clear_spot_ws_if_transport(&e.to_string()).await,
                         }
                     }
                     warn!(symbol = %sym, "Spot WS klines failed, falling back to REST");
                 }
-                let interval = if interval_secs >= 3600 {
-                    KlinesIntervalEnum::Interval1h
-                } else if interval_secs >= 900 {
-                    KlinesIntervalEnum::Interval15m
-                } else if interval_secs >= 300 {
-                    KlinesIntervalEnum::Interval5m
-                } else {
-                    KlinesIntervalEnum::Interval1m
+                let interval = match interval_secs {
+                    14400.. => KlinesIntervalEnum::Interval4h,
+                    7200..=14399 => KlinesIntervalEnum::Interval2h,
+                    3600..=7199 => KlinesIntervalEnum::Interval1h,
+                    1800..=3599 => KlinesIntervalEnum::Interval30m,
+                    900..=1799 => KlinesIntervalEnum::Interval15m,
+                    300..=899 => KlinesIntervalEnum::Interval5m,
+                    180..=299 => KlinesIntervalEnum::Interval3m,
+                    _ => KlinesIntervalEnum::Interval1m,
                 };
                 let client = if self.testnet {
                     SpotRestApi::testnet(rest_conf)
@@ -659,14 +700,15 @@ impl BinanceScanner {
                 }
             }
             MarketKind::Futures => {
-                let interval = if interval_secs >= 3600 {
-                    KlineCandlestickDataIntervalEnum::Interval1h
-                } else if interval_secs >= 900 {
-                    KlineCandlestickDataIntervalEnum::Interval15m
-                } else if interval_secs >= 300 {
-                    KlineCandlestickDataIntervalEnum::Interval5m
-                } else {
-                    KlineCandlestickDataIntervalEnum::Interval1m
+                let interval = match interval_secs {
+                    14400.. => KlineCandlestickDataIntervalEnum::Interval4h,
+                    7200..=14399 => KlineCandlestickDataIntervalEnum::Interval2h,
+                    3600..=7199 => KlineCandlestickDataIntervalEnum::Interval1h,
+                    1800..=3599 => KlineCandlestickDataIntervalEnum::Interval30m,
+                    900..=1799 => KlineCandlestickDataIntervalEnum::Interval15m,
+                    300..=899 => KlineCandlestickDataIntervalEnum::Interval5m,
+                    180..=299 => KlineCandlestickDataIntervalEnum::Interval3m,
+                    _ => KlineCandlestickDataIntervalEnum::Interval1m,
                 };
                 let client = if self.testnet {
                     DerivativesTradingUsdsFuturesRestApi::testnet(rest_conf)
@@ -703,31 +745,31 @@ impl BinanceScanner {
                         .symbol(sym)
                         .build()
                     {
-                        if let Ok(resp) = ws.symbol_price_ticker(params).await {
-                            if let Ok(futures_ws::SymbolPriceTickerResponse::SymbolPriceTickerResponse1(body)) =
-                                resp.data()
-                            {
-                                if let Some(res) = body.result {
-                                    if let Some(price) = res
-                                        .price
-                                        .as_deref()
-                                        .and_then(|s| Decimal::from_str(s).ok())
-                                    {
-                                        let open_time = res
-                                            .time
-                                            .and_then(DateTime::from_timestamp_millis)
-                                            .unwrap_or_else(Utc::now);
-                                        return vec![Candle {
-                                            open_time,
-                                            open: price,
-                                            high: price,
-                                            low: price,
-                                            close: price,
-                                            volume: Decimal::ZERO,
-                                        }];
+                        match ws.symbol_price_ticker(params).await {
+                            Ok(resp) => match resp.data() {
+                                Ok(futures_ws::SymbolPriceTickerResponse::SymbolPriceTickerResponse1(body)) => {
+                                    if let Some(res) = body.result {
+                                        if let Some(price) = res
+                                            .price
+                                            .as_deref()
+                                            .and_then(|s| Decimal::from_str(s).ok())
+                                        {
+                                            let open_time = align_candle_time(res.time, interval_secs);
+                                            return vec![Candle {
+                                                open_time,
+                                                open: price,
+                                                high: price,
+                                                low: price,
+                                                close: price,
+                                                volume: Decimal::ZERO,
+                                            }];
+                                        }
                                     }
                                 }
-                            }
+                                Ok(_) => {}
+                                Err(e) => self.clear_futures_ws_if_transport(&e.to_string()).await,
+                            },
+                            Err(e) => self.clear_futures_ws_if_transport(&e.to_string()).await,
                         }
                     }
                 }
@@ -735,6 +777,15 @@ impl BinanceScanner {
             }
         }
     }
+}
+
+pub fn align_candle_time(ts_ms: Option<i64>, interval_secs: u64) -> DateTime<Utc> {
+    let ts = ts_ms
+        .and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    let secs = interval_secs.max(1) as i64;
+    let bucket = ts.timestamp() - ts.timestamp().rem_euclid(secs);
+    DateTime::from_timestamp(bucket, 0).unwrap_or(ts)
 }
 
 fn parse_ticker_item(
@@ -962,5 +1013,13 @@ mod tests {
         assert_eq!(parsed[0].market, MarketKind::Futures);
         assert_eq!(parsed[0].quote_volume_usdt, dec!(50000000));
         assert_eq!(parsed[0].price_change_pct, dec!(3.5));
+    }
+
+    #[test]
+    fn test_align_candle_time_floors_to_interval_bucket() {
+        // 1700000015s = 2023-11-14T22:13:35Z -> floored to 60s bucket 22:13:00Z (1700000000 - 20 = 1699999980)
+        let aligned = align_candle_time(Some(1_700_000_015_432), 60);
+        assert_eq!(aligned.timestamp() % 60, 0);
+        assert!(aligned.timestamp() <= 1_700_000_015);
     }
 }

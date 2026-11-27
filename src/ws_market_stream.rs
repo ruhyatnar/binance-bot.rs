@@ -314,6 +314,22 @@ async fn subscribe_futures_streams(
     Ok((client, keep_streams))
 }
 
+fn should_attempt_reconnect(
+    has_pairs: bool,
+    is_connected: bool,
+    next_retry_at: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    if !has_pairs || is_connected {
+        return false;
+    }
+    next_retry_at.map(|t| now >= t).unwrap_or(true)
+}
+
+fn next_backoff_secs(current: u64) -> u64 {
+    (current * 2).min(30)
+}
+
 pub async fn init_binance_ws_market_stream(
     instruments: &IndexedInstruments,
     testnet: bool,
@@ -357,50 +373,60 @@ pub async fn init_binance_ws_market_stream(
         health.tick().await;
         let mut spot_backoff = 2u64;
         let mut futures_backoff = 2u64;
+        let mut spot_next_retry: Option<tokio::time::Instant> = None;
+        let mut futures_next_retry: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
                 _ = health.tick() => {
-                    if let Some((client, _)) = spot_state.as_ref() {
-                        if !client.is_connected().await {
+                    let now = tokio::time::Instant::now();
+                    let spot_connected = match spot_state.as_ref() {
+                        Some((c, _)) => c.is_connected().await,
+                        None => false,
+                    };
+                    if should_attempt_reconnect(!spot_pairs.is_empty(), spot_connected, spot_next_retry, now) {
+                        if let Some((old_c, _)) = spot_state.take() {
                             warn!("Spot WS market stream disconnected, reconnecting...");
                             let _ = tx.send(ReconnectEvent::Reconnecting(ExchangeId::BinanceSpot));
-                            if let Some((old_c, _)) = spot_state.take() {
-                                let _ = old_c.disconnect().await;
+                            let _ = old_c.disconnect().await;
+                        }
+                        match subscribe_spot_streams(&spot_pairs, testnet, &tx, &mut sub_id).await {
+                            Ok(next) => {
+                                spot_state = Some(next);
+                                spot_backoff = 2;
+                                spot_next_retry = None;
+                                info!("Spot WS market stream reconnected");
                             }
-                            tokio::time::sleep(std::time::Duration::from_secs(spot_backoff)).await;
-                            match subscribe_spot_streams(&spot_pairs, testnet, &tx, &mut sub_id).await {
-                                Ok(next) => {
-                                    spot_state = Some(next);
-                                    spot_backoff = 2;
-                                    info!("Spot WS market stream reconnected");
-                                }
-                                Err(err) => {
-                                    warn!(?err, "Spot WS market stream reconnect failed");
-                                    spot_backoff = (spot_backoff * 2).min(30);
-                                }
+                            Err(err) => {
+                                warn!(?err, backoff_secs = spot_backoff, "Spot WS market stream reconnect failed");
+                                spot_next_retry = Some(now + std::time::Duration::from_secs(spot_backoff));
+                                spot_backoff = next_backoff_secs(spot_backoff);
                             }
                         }
                     }
-                    if let Some((client, _)) = futures_state.as_ref() {
-                        if !client.is_connected().await {
+
+                    let futures_connected = match futures_state.as_ref() {
+                        Some((c, _)) => c.is_connected().await,
+                        None => false,
+                    };
+                    if should_attempt_reconnect(!futures_pairs.is_empty(), futures_connected, futures_next_retry, now) {
+                        if let Some((old_c, _)) = futures_state.take() {
                             warn!("Futures WS market stream disconnected, reconnecting...");
                             let _ = tx.send(ReconnectEvent::Reconnecting(ExchangeId::BinanceFuturesUsd));
-                            if let Some((old_c, _)) = futures_state.take() {
-                                let _ = old_c.disconnect().await;
+                            let _ = old_c.disconnect().await;
+                        }
+                        match subscribe_futures_streams(&futures_pairs, testnet, &tx, &mut sub_id).await {
+                            Ok(next) => {
+                                futures_state = Some(next);
+                                futures_backoff = 2;
+                                futures_next_retry = None;
+                                info!("Futures WS market stream reconnected");
                             }
-                            tokio::time::sleep(std::time::Duration::from_secs(futures_backoff)).await;
-                            match subscribe_futures_streams(&futures_pairs, testnet, &tx, &mut sub_id).await {
-                                Ok(next) => {
-                                    futures_state = Some(next);
-                                    futures_backoff = 2;
-                                    info!("Futures WS market stream reconnected");
-                                }
-                                Err(err) => {
-                                    warn!(?err, "Futures WS market stream reconnect failed");
-                                    futures_backoff = (futures_backoff * 2).min(30);
-                                }
+                            Err(err) => {
+                                warn!(?err, backoff_secs = futures_backoff, "Futures WS market stream reconnect failed");
+                                futures_next_retry = Some(now + std::time::Duration::from_secs(futures_backoff));
+                                futures_backoff = next_backoff_secs(futures_backoff);
                             }
                         }
                     }
@@ -526,5 +552,21 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_reconnect_retries_when_state_none_and_respects_backoff() {
+        let now = tokio::time::Instant::now();
+        // When state is None (is_connected = false) and has_pairs = true, must retry immediately if no timer
+        assert!(should_attempt_reconnect(true, false, None, now));
+        // Must wait until next_retry_at
+        let future = now + std::time::Duration::from_secs(4);
+        assert!(!should_attempt_reconnect(true, false, Some(future), now));
+        assert!(should_attempt_reconnect(true, false, Some(future), future));
+        // Connected or no pairs -> do not reconnect
+        assert!(!should_attempt_reconnect(true, true, None, now));
+        assert!(!should_attempt_reconnect(false, false, None, now));
+        assert_eq!(next_backoff_secs(2), 4);
+        assert_eq!(next_backoff_secs(16), 30);
     }
 }

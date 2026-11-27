@@ -1,8 +1,8 @@
 use crate::execution::{
-    BinanceExecutionConfig, build_account_snapshot, build_open_result, build_rest_config,
-    build_ws_api_config, cancel_error, cancel_ok, classify_order_error, clone_order_key,
-    is_transport_error, parse_dec, parse_open_order, parse_order_snapshot, parse_trade_row,
-    resolve_cancel_id, spawn_account_poller,
+    BinanceExecutionConfig, TerminalOrderTracker, build_account_snapshot, build_rest_config,
+    build_ws_api_config, cancel_error, cancel_ok, classify_open_response, classify_order_error,
+    clone_order_key, diff_disappeared_orders, is_transport_error, parse_dec, parse_open_order,
+    parse_order_snapshot, parse_trade_row, resolve_cancel_id, spawn_account_poller,
 };
 use barter_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
@@ -38,7 +38,7 @@ use binance_sdk::spot::{
 };
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
@@ -50,6 +50,7 @@ pub struct BinanceSpotClient {
     config: BinanceExecutionConfig,
     rest: RestApi,
     ws: Arc<Mutex<Option<WebsocketApi>>>,
+    terminal_cids: Arc<TerminalOrderTracker>,
 }
 
 impl std::fmt::Debug for BinanceSpotClient {
@@ -143,15 +144,35 @@ impl BinanceSpotClient {
         &self,
         wanted: &HashSet<String>,
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
-        let resp = self
-            .rest
-            .get_open_orders(GetOpenOrdersParams::default())
-            .await
-            .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
-        let data = resp
-            .data()
-            .await
-            .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+        let mut data = Vec::new();
+        if !wanted.is_empty() && wanted.len() <= 10 {
+            for sym in wanted {
+                let params = GetOpenOrdersParams::builder()
+                    .symbol(sym.clone())
+                    .build()
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                let resp = self
+                    .rest
+                    .get_open_orders(params)
+                    .await
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                let mut rows = resp
+                    .data()
+                    .await
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                data.append(&mut rows);
+            }
+        } else {
+            let resp = self
+                .rest
+                .get_open_orders(GetOpenOrdersParams::default())
+                .await
+                .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+            data = resp
+                .data()
+                .await
+                .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+        }
 
         let mut out = Vec::new();
         for o in data {
@@ -269,6 +290,7 @@ impl ExecutionClient for BinanceSpotClient {
             config,
             rest,
             ws: Arc::new(Mutex::new(None)),
+            terminal_cids: Arc::new(TerminalOrderTracker::default()),
         }
     }
 
@@ -305,16 +327,10 @@ impl ExecutionClient for BinanceSpotClient {
                         "Spot User Data Stream subscribed via WebSocket API"
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
-                    if let Ok(snapshot) = self.account_snapshot(assets, instruments).await {
-                        let _ = tx.send(AccountEvent::new(
-                            Self::EXCHANGE,
-                            AccountEventKind::Snapshot(snapshot),
-                        ));
-                    }
-
                     let wanted_assets: HashSet<String> =
                         assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
                     let tx_msg = tx.clone();
+                    let terminal_bg = Arc::clone(&self.terminal_cids);
                     uds_stream.on_message(move |event| match event {
                         UserDataStreamEventsResponse::ExecutionReport(rep) => {
                             if let Some(trade) = parse_spot_execution_report_trade(&rep) {
@@ -324,6 +340,9 @@ impl ExecutionClient for BinanceSpotClient {
                                 ));
                             }
                             if let Some(order) = parse_spot_execution_report_order(&rep) {
+                                if matches!(order.state, OrderState::Inactive(_)) {
+                                    terminal_bg.record_terminal(order.key.cid.clone());
+                                }
                                 let _ = tx_msg.send(AccountEvent::new(
                                     Self::EXCHANGE,
                                     AccountEventKind::OrderSnapshot(Snapshot(order)),
@@ -357,15 +376,40 @@ impl ExecutionClient for BinanceSpotClient {
                     let assets_bg = assets.to_vec();
                     let instruments_bg = instruments.to_vec();
                     tokio::spawn(async move {
-                        let _keep_ws = ws;
                         let _keep_uds = uds_stream;
                         let mut reconcile = tokio::time::interval(Duration::from_secs(60));
                         reconcile.tick().await;
+                        let mut health = tokio::time::interval(Duration::from_secs(10));
+                        health.tick().await;
+                        let mut prev_open: HashMap<barter_execution::order::id::ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> = HashMap::new();
                         loop {
                             tokio::select! {
                                 _ = tx.closed() => break,
+                                _ = health.tick() => {
+                                    if !ws.is_connected().await {
+                                        warn!("Spot WS User Data Stream disconnected, triggering reconnect");
+                                        *client_bg.ws.lock().await = None;
+                                        break;
+                                    }
+                                }
                                 _ = reconcile.tick() => {
-                                    if let Ok(snapshot) = client_bg.account_snapshot(&assets_bg, &instruments_bg).await {
+                                    if let Ok(balances) = client_bg.fetch_balances(&assets_bg).await {
+                                        let open_orders = client_bg.fetch_open_orders(&instruments_bg).await.unwrap_or_default();
+                                        for disappeared in diff_disappeared_orders(&prev_open, &open_orders) {
+                                            if tx.send(AccountEvent::new(
+                                                Self::EXCHANGE,
+                                                AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                            )).is_err() {
+                                                return;
+                                            }
+                                        }
+                                        prev_open = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
+                                        let snapshot = build_account_snapshot(
+                                            Self::EXCHANGE,
+                                            balances,
+                                            &instruments_bg,
+                                            open_orders,
+                                        );
                                         if tx.send(AccountEvent::new(
                                             Self::EXCHANGE,
                                             AccountEventKind::Snapshot(snapshot),
@@ -382,6 +426,7 @@ impl ExecutionClient for BinanceSpotClient {
                     return Ok(Box::pin(UnboundedReceiverStream::new(rx)));
                 }
                 Err(err) => {
+                    self.clear_ws_if_transport(&err.to_string()).await;
                     warn!(?err, "Spot WS User Data Stream subscribe failed, falling back to REST poller");
                 }
             },
@@ -503,12 +548,14 @@ impl ExecutionClient for BinanceSpotClient {
             match builder.build() {
                 Ok(params) => match ws.order_place(params).await {
                     Ok(resp) => match resp.data() {
-                        Ok(data) => Ok(build_open_result(
+                        Ok(data) => classify_open_response(
+                            data.status.as_deref(),
                             data.order_id,
                             data.executed_qty.as_deref(),
+                            request.state.quantity,
                             data.transact_time,
                             &key,
-                        )),
+                        ),
                         Err(e) => {
                             let msg = e.to_string();
                             self.clear_ws_if_transport(&msg).await;
@@ -551,12 +598,14 @@ impl ExecutionClient for BinanceSpotClient {
             match builder.build() {
                 Ok(params) => match self.rest.new_order(params).await {
                     Ok(resp) => match resp.data().await {
-                        Ok(data) => Ok(build_open_result(
+                        Ok(data) => classify_open_response(
+                            data.status.as_deref(),
                             data.order_id,
                             data.executed_qty.as_deref(),
+                            request.state.quantity,
                             data.transact_time,
                             &key,
-                        )),
+                        ),
                         Err(e) => Err(classify_order_error(e)),
                     },
                     Err(e) => Err(classify_order_error(e)),
@@ -564,6 +613,14 @@ impl ExecutionClient for BinanceSpotClient {
                 Err(e) => Err(classify_order_error(e)),
             }
         };
+
+        if let Ok(ref open) = state {
+            if open.filled_quantity < request.state.quantity
+                && self.terminal_cids.is_terminal(&key.cid)
+            {
+                return None;
+            }
+        }
 
         Some(Order::new(
             key,
@@ -582,24 +639,28 @@ impl ExecutionClient for BinanceSpotClient {
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
         let wanted: HashSet<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
         if let Ok(ws) = self.get_ws().await {
-            if let Ok(resp) = ws.account_status(AccountStatusParams::default()).await {
-                if let Ok(data) = resp.data() {
-                    let now = Utc::now();
-                    return Ok(data
-                        .balances
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|b| {
-                            Self::map_balance_row(
-                                b.asset,
-                                b.free.as_deref(),
-                                b.locked.as_deref(),
-                                &wanted,
-                                now,
-                            )
-                        })
-                        .collect());
-                }
+            match ws.account_status(AccountStatusParams::default()).await {
+                Ok(resp) => match resp.data() {
+                    Ok(data) => {
+                        let now = Utc::now();
+                        return Ok(data
+                            .balances
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|b| {
+                                Self::map_balance_row(
+                                    b.asset,
+                                    b.free.as_deref(),
+                                    b.locked.as_deref(),
+                                    &wanted,
+                                    now,
+                                )
+                            })
+                            .collect());
+                    }
+                    Err(e) => self.clear_ws_if_transport(&e.to_string()).await,
+                },
+                Err(e) => self.clear_ws_if_transport(&e.to_string()).await,
             }
             warn!("Spot WS account_status failed, falling back to REST");
         }
@@ -615,32 +676,67 @@ impl ExecutionClient for BinanceSpotClient {
             .map(|i| i.name().to_uppercase())
             .collect();
         if let Ok(ws) = self.get_ws().await {
-            if let Ok(resp) = ws
-                .open_orders_status(OpenOrdersStatusParams::default())
-                .await
-            {
-                if let Ok(data) = resp.data() {
-                    let mut out = Vec::new();
-                    for o in data {
-                        let Some(sym) = o.symbol else { continue };
-                        if !wanted.is_empty() && !wanted.contains(&sym.to_uppercase()) {
-                            continue;
+            let mut data = Vec::new();
+            let mut ws_ok = true;
+            if !wanted.is_empty() && wanted.len() <= 10 {
+                for sym in &wanted {
+                    let Ok(params) = OpenOrdersStatusParams::builder().symbol(sym.clone()).build()
+                    else {
+                        ws_ok = false;
+                        break;
+                    };
+                    match ws.open_orders_status(params).await {
+                        Ok(resp) => match resp.data() {
+                            Ok(mut rows) => data.append(&mut rows),
+                            Err(e) => {
+                                self.clear_ws_if_transport(&e.to_string()).await;
+                                ws_ok = false;
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            self.clear_ws_if_transport(&e.to_string()).await;
+                            ws_ok = false;
+                            break;
                         }
-                        out.push(parse_open_order(
-                            Self::EXCHANGE,
-                            sym,
-                            o.side.as_deref(),
-                            o.r#type.as_deref(),
-                            o.price.as_deref(),
-                            o.orig_qty.as_deref(),
-                            o.executed_qty.as_deref(),
-                            o.time,
-                            o.client_order_id,
-                            o.order_id,
-                        ));
                     }
-                    return Ok(out);
                 }
+            } else {
+                match ws.open_orders_status(OpenOrdersStatusParams::default()).await {
+                    Ok(resp) => match resp.data() {
+                        Ok(rows) => data = rows,
+                        Err(e) => {
+                            self.clear_ws_if_transport(&e.to_string()).await;
+                            ws_ok = false;
+                        }
+                    },
+                    Err(e) => {
+                        self.clear_ws_if_transport(&e.to_string()).await;
+                        ws_ok = false;
+                    }
+                }
+            }
+            if ws_ok {
+                let mut out = Vec::new();
+                for o in data {
+                    let Some(sym) = o.symbol else { continue };
+                    if !wanted.is_empty() && !wanted.contains(&sym.to_uppercase()) {
+                        continue;
+                    }
+                    out.push(parse_open_order(
+                        Self::EXCHANGE,
+                        sym,
+                        o.side.as_deref(),
+                        o.r#type.as_deref(),
+                        o.price.as_deref(),
+                        o.orig_qty.as_deref(),
+                        o.executed_qty.as_deref(),
+                        o.time,
+                        o.client_order_id,
+                        o.order_id,
+                    ));
+                }
+                return Ok(out);
             }
             warn!("Spot WS open_orders_status failed, falling back to REST");
         }
@@ -663,13 +759,21 @@ impl ExecutionClient for BinanceSpotClient {
                     ws_ok = false;
                     break;
                 };
-                let Ok(resp) = ws.my_trades(params).await else {
-                    ws_ok = false;
-                    break;
+                let resp = match ws.my_trades(params).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.clear_ws_if_transport(&e.to_string()).await;
+                        ws_ok = false;
+                        break;
+                    }
                 };
-                let Ok(items) = resp.data() else {
-                    ws_ok = false;
-                    break;
+                let items = match resp.data() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.clear_ws_if_transport(&e.to_string()).await;
+                        ws_ok = false;
+                        break;
+                    }
                 };
                 for t in items {
                     let symbol = t.symbol.unwrap_or_else(|| sym.clone());

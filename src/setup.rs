@@ -11,6 +11,26 @@ use rand_core::OsRng;
 use std::io::{self, Write};
 use std::path::Path;
 
+fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
+}
+
 pub fn generate_ed25519_keypair(priv_path: &Path) -> Result<String> {
     if let Some(parent) = priv_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -22,12 +42,7 @@ pub fn generate_ed25519_keypair(priv_path: &Path) -> Result<String> {
     let priv_pem = signing_key.to_pkcs8_pem(Default::default())?;
     let pub_pem = signing_key.verifying_key().to_public_key_pem(Default::default())?;
 
-    std::fs::write(priv_path, priv_pem.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(priv_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_secret_file(priv_path, priv_pem.as_bytes())?;
 
     Ok(pub_pem)
 }
@@ -109,12 +124,7 @@ pub async fn run_setup_wizard() -> Result<()> {
         env_content.push_str(&line);
         env_content.push('\n');
     }
-    std::fs::write(".env", env_content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(".env", std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_secret_file(Path::new(".env"), env_content.as_bytes())?;
     println!("Wrote .env (git-ignored, mode 0600).");
 
     if !api_key.is_empty() {

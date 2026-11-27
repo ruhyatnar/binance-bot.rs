@@ -1,8 +1,8 @@
 use crate::execution::{
-    BinanceExecutionConfig, build_account_snapshot, build_open_result, build_rest_config,
-    build_ws_api_config, cancel_error, cancel_ok, classify_order_error, clone_order_key,
-    is_transport_error, parse_dec, parse_open_order, parse_order_snapshot, parse_trade_row,
-    resolve_cancel_id, spawn_account_poller,
+    BinanceExecutionConfig, TerminalOrderTracker, build_account_snapshot, build_rest_config,
+    build_ws_api_config, cancel_error, cancel_ok, classify_open_response, classify_order_error,
+    clone_order_key, diff_disappeared_orders, is_transport_error, parse_dec, parse_open_order,
+    parse_order_snapshot, parse_trade_row, resolve_cancel_id, spawn_account_poller,
 };
 use anyhow::Result;
 use barter_execution::{
@@ -12,10 +12,11 @@ use barter_execution::{
     error::UnindexedClientError,
     order::{
         Order, OrderKind, TimeInForce,
+        id::ClientOrderId,
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
         state::{Open, OrderState},
     },
-    trade::Trade,
+    trade::{Trade, TradeId},
 };
 use barter_instrument::{
     Side,
@@ -41,7 +42,9 @@ use binance_sdk::{
             KeepaliveUserDataStreamParams, NewOrderParams as WsNewOrderParams,
             NewOrderSideEnum as WsNewOrderSideEnum,
             NewOrderTimeInForceEnum as WsNewOrderTimeInForceEnum,
-            NewOrderTypeEnum as WsNewOrderTypeEnum, StartUserDataStreamParams, WebsocketApi,
+            NewOrderTypeEnum as WsNewOrderTypeEnum,
+            PositionInformationV2Params as WsPositionInformationV2Params,
+            QueryOrderParams as WsQueryOrderParams, StartUserDataStreamParams, WebsocketApi,
         },
         websocket_streams::{
             OrderTradeUpdate, UserDataStreamEventsResponse, WebsocketStreams as FuturesWsStreams,
@@ -51,7 +54,7 @@ use binance_sdk::{
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use rust_decimal::Decimal;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
@@ -63,6 +66,7 @@ pub struct BinanceFuturesClient {
     config: BinanceExecutionConfig,
     rest: RestApi,
     ws: Arc<Mutex<Option<WebsocketApi>>>,
+    terminal_cids: Arc<TerminalOrderTracker>,
 }
 
 impl std::fmt::Debug for BinanceFuturesClient {
@@ -122,6 +126,63 @@ impl BinanceFuturesClient {
         Ok(())
     }
 
+    pub async fn query_order_ws(&self, symbol: &str, order_id: i64) -> Result<Option<String>> {
+        let ws = self.get_ws().await?;
+        let params = WsQueryOrderParams::builder(symbol.to_uppercase())
+            .order_id(order_id)
+            .build()?;
+        let resp = match ws.query_order(params).await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                self.clear_ws_if_transport(&msg).await;
+                return Err(e);
+            }
+        };
+        let data = match resp.data() {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string();
+                self.clear_ws_if_transport(&msg).await;
+                return Err(e.into());
+            }
+        };
+        Ok(data.status)
+    }
+
+    pub async fn fetch_positions_ws(&self) -> Result<Vec<(String, Side, Decimal, Decimal)>> {
+        let ws = self.get_ws().await?;
+        let resp = match ws
+            .position_information_v2(WsPositionInformationV2Params::default())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.clear_ws_if_transport(&e.to_string()).await;
+                return Err(e);
+            }
+        };
+        let rows = match resp.data() {
+            Ok(d) => d,
+            Err(e) => {
+                self.clear_ws_if_transport(&e.to_string()).await;
+                return Err(e.into());
+            }
+        };
+        let mut out = Vec::new();
+        for p in rows {
+            let Some(sym) = p.symbol else { continue };
+            let amt = parse_dec(p.position_amt.as_deref());
+            if amt.is_zero() {
+                continue;
+            }
+            let side = if amt > Decimal::ZERO { Side::Buy } else { Side::Sell };
+            let entry = parse_dec(p.entry_price.as_deref());
+            out.push((sym.to_uppercase(), side, amt.abs(), entry));
+        }
+        Ok(out)
+    }
+
     async fn clear_ws_if_transport(&self, err_msg: &str) {
         if is_transport_error(err_msg) {
             *self.ws.lock().await = None;
@@ -154,12 +215,26 @@ impl BinanceFuturesClient {
         &self,
         wanted_assets: &[String],
         tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
+        uds_seen: &Arc<std::sync::Mutex<(DateTime<Utc>, HashSet<TradeId>)>>,
     ) -> Result<(FuturesWsStreams, Box<dyn std::any::Any + Send>)> {
         let ws = self.get_ws().await?;
-        let resp = ws
+        let resp = match ws
             .start_user_data_stream(StartUserDataStreamParams::default())
-            .await?;
-        let data = resp.data()?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.clear_ws_if_transport(&e.to_string()).await;
+                return Err(e);
+            }
+        };
+        let data = match resp.data() {
+            Ok(d) => d,
+            Err(e) => {
+                self.clear_ws_if_transport(&e.to_string()).await;
+                return Err(e.into());
+            }
+        };
         let listen_key = data
             .listen_key
             .ok_or_else(|| anyhow::anyhow!("missing Futures listenKey"))?;
@@ -174,15 +249,27 @@ impl BinanceFuturesClient {
 
         let wanted: HashSet<String> = wanted_assets.iter().cloned().collect();
         let tx_msg = tx.clone();
+        let terminal_bg = Arc::clone(&self.terminal_cids);
+        let seen_bg = Arc::clone(uds_seen);
         uds_stream.on_message(move |event| match event {
             UserDataStreamEventsResponse::OrderTradeUpdate(upd) => {
                 if let Some(trade) = parse_futures_order_trade_update(&upd) {
+                    {
+                        let mut guard = seen_bg.lock().unwrap();
+                        if trade.time_exchange > guard.0 {
+                            guard.0 = trade.time_exchange;
+                        }
+                        guard.1.insert(trade.id.clone());
+                    }
                     let _ = tx_msg.send(AccountEvent::new(
                         Self::EXCHANGE,
                         AccountEventKind::Trade(trade),
                     ));
                 }
                 if let Some(order) = parse_futures_order_trade_update_order(&upd) {
+                    if matches!(order.state, OrderState::Inactive(_)) {
+                        terminal_bg.record_terminal(order.key.cid.clone());
+                    }
                     let _ = tx_msg.send(AccountEvent::new(
                         Self::EXCHANGE,
                         AccountEventKind::OrderSnapshot(Snapshot(order)),
@@ -196,6 +283,7 @@ impl BinanceFuturesClient {
                     .unwrap_or_else(Utc::now);
                 if let Some(a) = acc.a {
                     for b in a.b_uppercase.unwrap_or_default() {
+                        // Note: `cw` is Cross Wallet Balance (isolated available balance is tracked separately by Binance).
                         if let Some(bal) = Self::map_balance_row(
                             b.a,
                             b.wb.as_deref(),
@@ -251,7 +339,7 @@ pub fn parse_futures_order_trade_update(
     upd: &OrderTradeUpdate,
 ) -> Option<Trade<QuoteAsset, InstrumentNameExchange>> {
     let o = upd.o.as_ref()?;
-    if o.x.as_deref() != Some("TRADE") {
+    if !matches!(o.x.as_deref(), Some("TRADE" | "CALCULATED")) {
         return None;
     }
     let symbol = o.s.clone()?;
@@ -302,6 +390,7 @@ impl ExecutionClient for BinanceFuturesClient {
             config,
             rest,
             ws: Arc::new(Mutex::new(None)),
+            terminal_cids: Arc::new(TerminalOrderTracker::default()),
         }
     }
 
@@ -327,21 +416,17 @@ impl ExecutionClient for BinanceFuturesClient {
     ) -> Result<Self::AccountStream, UnindexedClientError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let wanted_assets: Vec<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
+        let uds_seen = Arc::new(std::sync::Mutex::new((Utc::now(), HashSet::new())));
 
-        if let Ok((ws_streams, keep_uds)) = self.connect_uds_stream(&wanted_assets, &tx).await {
+        if let Ok((ws_streams, keep_uds)) = self.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
             info!(
                 testnet = self.config.testnet,
                 "Futures User Data Stream subscribed via WebSocket"
             );
-            if let Ok(snapshot) = self.account_snapshot(assets, instruments).await {
-                let _ = tx.send(AccountEvent::new(
-                    Self::EXCHANGE,
-                    AccountEventKind::Snapshot(snapshot),
-                ));
-            }
 
             let client_bg = self.clone();
             let assets_bg = assets.to_vec();
+            let instruments_bg = instruments.to_vec();
             tokio::spawn(async move {
                 let mut cur_streams = ws_streams;
                 let mut _keep_uds = keep_uds;
@@ -351,6 +436,46 @@ impl ExecutionClient for BinanceFuturesClient {
                 reconcile.tick().await;
                 let mut health = tokio::time::interval(Duration::from_secs(15));
                 health.tick().await;
+                let mut prev_open: HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> = HashMap::new();
+
+                let resync_after_reconnect = |prev: &mut HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>>| {
+                    let c = client_bg.clone();
+                    let a = assets_bg.clone();
+                    let i = instruments_bg.clone();
+                    let tx_r = tx.clone();
+                    let seen_r = Arc::clone(&uds_seen);
+                    let mut prev_snap = prev.clone();
+                    async move {
+                        if let Ok(balances) = c.fetch_balances(&a).await {
+                            let open_orders = c.fetch_open_orders(&i).await.unwrap_or_default();
+                            for disappeared in diff_disappeared_orders(&prev_snap, &open_orders) {
+                                let _ = tx_r.send(AccountEvent::new(
+                                    Self::EXCHANGE,
+                                    AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                ));
+                            }
+                            prev_snap = open_orders.iter().map(|o| (o.key.cid.clone(), o.clone())).collect();
+                            let snap = build_account_snapshot(Self::EXCHANGE, balances, &i, open_orders);
+                            let _ = tx_r.send(AccountEvent::new(
+                                Self::EXCHANGE,
+                                AccountEventKind::Snapshot(snap),
+                            ));
+                        }
+                        let since = seen_r.lock().unwrap().0 - chrono::Duration::seconds(5);
+                        if let Ok(trades) = c.fetch_trades(since).await {
+                            for tr in trades {
+                                let is_new = seen_r.lock().unwrap().1.insert(tr.id.clone());
+                                if is_new {
+                                    let _ = tx_r.send(AccountEvent::new(
+                                        Self::EXCHANGE,
+                                        AccountEventKind::Trade(tr),
+                                    ));
+                                }
+                            }
+                        }
+                        prev_snap
+                    }
+                };
 
                 loop {
                     tokio::select! {
@@ -363,9 +488,10 @@ impl ExecutionClient for BinanceFuturesClient {
                             if !ok {
                                 warn!("Futures WS user data stream keepalive failed, reconnecting UDS");
                                 let _ = cur_streams.disconnect().await;
-                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx).await {
+                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
                                     cur_streams = next_s;
                                     _keep_uds = next_u;
+                                    prev_open = resync_after_reconnect(&mut prev_open).await;
                                 }
                             }
                         }
@@ -373,9 +499,10 @@ impl ExecutionClient for BinanceFuturesClient {
                             if !cur_streams.is_connected().await {
                                 warn!("Futures WS user data stream disconnected, reconnecting UDS");
                                 let _ = cur_streams.disconnect().await;
-                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx).await {
+                                if let Ok((next_s, next_u)) = client_bg.connect_uds_stream(&wanted_assets, &tx, &uds_seen).await {
                                     cur_streams = next_s;
                                     _keep_uds = next_u;
+                                    prev_open = resync_after_reconnect(&mut prev_open).await;
                                     info!("Futures WS User Data Stream reconnected");
                                 }
                             }
@@ -390,6 +517,17 @@ impl ExecutionClient for BinanceFuturesClient {
                                         return;
                                     }
                                 }
+                            }
+                            if let Ok(open_orders) = client_bg.fetch_open_orders(&instruments_bg).await {
+                                for disappeared in diff_disappeared_orders(&prev_open, &open_orders) {
+                                    if tx.send(AccountEvent::new(
+                                        Self::EXCHANGE,
+                                        AccountEventKind::OrderSnapshot(Snapshot(disappeared)),
+                                    )).is_err() {
+                                        return;
+                                    }
+                                }
+                                prev_open = open_orders.into_iter().map(|o| (o.key.cid.clone(), o)).collect();
                             }
                         }
                     }
@@ -515,12 +653,14 @@ impl ExecutionClient for BinanceFuturesClient {
             match builder.build() {
                 Ok(params) => match ws.new_order(params).await {
                     Ok(resp) => match resp.data() {
-                        Ok(data) => Ok(build_open_result(
+                        Ok(data) => classify_open_response(
+                            data.status.as_deref(),
                             data.order_id,
                             data.executed_qty.as_deref(),
+                            request.state.quantity,
                             data.update_time,
                             &key,
-                        )),
+                        ),
                         Err(e) => {
                             let msg = e.to_string();
                             self.clear_ws_if_transport(&msg).await;
@@ -564,12 +704,14 @@ impl ExecutionClient for BinanceFuturesClient {
             match builder.build() {
                 Ok(params) => match self.rest.new_order(params).await {
                     Ok(resp) => match resp.data().await {
-                        Ok(data) => Ok(build_open_result(
+                        Ok(data) => classify_open_response(
+                            data.status.as_deref(),
                             data.order_id,
                             data.executed_qty.as_deref(),
+                            request.state.quantity,
                             data.update_time,
                             &key,
-                        )),
+                        ),
                         Err(e) => Err(classify_order_error(e)),
                     },
                     Err(e) => Err(classify_order_error(e)),
@@ -577,6 +719,14 @@ impl ExecutionClient for BinanceFuturesClient {
                 Err(e) => Err(classify_order_error(e)),
             }
         };
+
+        if let Ok(ref open) = state {
+            if open.filled_quantity < request.state.quantity
+                && self.terminal_cids.is_terminal(&key.cid)
+            {
+                return None;
+            }
+        }
 
         Some(Order::new(
             key,
@@ -595,25 +745,29 @@ impl ExecutionClient for BinanceFuturesClient {
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
         let wanted: HashSet<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
         if let Ok(ws) = self.get_ws().await {
-            if let Ok(resp) = ws
+            match ws
                 .futures_account_balance_v2(WsFuturesAccountBalanceV2Params::default())
                 .await
             {
-                if let Ok(data) = resp.data() {
-                    let now = Utc::now();
-                    return Ok(data
-                        .into_iter()
-                        .filter_map(|b| {
-                            Self::map_balance_row(
-                                b.asset,
-                                b.balance.as_deref(),
-                                b.available_balance.as_deref(),
-                                &wanted,
-                                now,
-                            )
-                        })
-                        .collect());
-                }
+                Ok(resp) => match resp.data() {
+                    Ok(data) => {
+                        let now = Utc::now();
+                        return Ok(data
+                            .into_iter()
+                            .filter_map(|b| {
+                                Self::map_balance_row(
+                                    b.asset,
+                                    b.balance.as_deref(),
+                                    b.available_balance.as_deref(),
+                                    &wanted,
+                                    now,
+                                )
+                            })
+                            .collect());
+                    }
+                    Err(e) => self.clear_ws_if_transport(&e.to_string()).await,
+                },
+                Err(e) => self.clear_ws_if_transport(&e.to_string()).await,
             }
             warn!("Futures WS futures_account_balance_v2 failed, falling back to REST");
         }
@@ -624,20 +778,40 @@ impl ExecutionClient for BinanceFuturesClient {
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
-        let resp = self
-            .rest
-            .current_all_open_orders(CurrentAllOpenOrdersParams::default())
-            .await
-            .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
-        let data = resp
-            .data()
-            .await
-            .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
-
         let wanted: HashSet<String> = instruments
             .iter()
             .map(|i| i.name().to_uppercase())
             .collect();
+        let mut data = Vec::new();
+        if !wanted.is_empty() && wanted.len() <= 10 {
+            for sym in &wanted {
+                let params = CurrentAllOpenOrdersParams::builder()
+                    .symbol(sym.clone())
+                    .build()
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                let resp = self
+                    .rest
+                    .current_all_open_orders(params)
+                    .await
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                let mut rows = resp
+                    .data()
+                    .await
+                    .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+                data.append(&mut rows);
+            }
+        } else {
+            let resp = self
+                .rest
+                .current_all_open_orders(CurrentAllOpenOrdersParams::default())
+                .await
+                .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+            data = resp
+                .data()
+                .await
+                .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
+        }
+
         let mut out = Vec::new();
 
         for o in data {
@@ -764,5 +938,23 @@ mod tests {
         upd.o = Some(Box::new(inner));
         let expired = parse_futures_order_trade_update_order(&upd).expect("EXPIRED");
         assert!(matches!(expired.state, OrderState::Inactive(InactiveOrderState::Expired)));
+    }
+
+    #[test]
+    fn test_parse_futures_calculated_liquidation_trade() {
+        let mut upd = OrderTradeUpdate::default();
+        let mut inner = OrderTradeUpdateO::default();
+        inner.x = Some("CALCULATED".into());
+        inner.s = Some("BTCUSDT".into());
+        inner.s_uppercase = Some("SELL".into());
+        inner.i = Some(9001);
+        inner.t = Some(9002);
+        inner.l = Some("0.01".into());
+        inner.l_uppercase = Some("58000.0".into());
+        upd.o = Some(Box::new(inner));
+
+        let trade = parse_futures_order_trade_update(&upd).expect("should parse CALCULATED");
+        assert_eq!(trade.side, Side::Sell);
+        assert_eq!(trade.quantity, dec!(0.01));
     }
 }

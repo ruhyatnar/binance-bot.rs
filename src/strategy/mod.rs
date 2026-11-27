@@ -25,8 +25,10 @@ use barter_instrument::exchange::{ExchangeId, ExchangeIndex};
 use barter_instrument::instrument::InstrumentIndex;
 use barter_instrument::instrument::kind::InstrumentKind;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
+use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 #[derive(Debug, Clone)]
 pub struct SignalOrder {
@@ -40,6 +42,12 @@ pub struct SignalOrder {
 pub trait BotStrategy: Send + Sync + Debug {
     fn id(&self) -> StrategyId;
     fn evaluate(&self, instrument: &InstrumentState<BotInstrumentData>) -> Vec<SignalOrder>;
+    fn cancel_orders(
+        &self,
+        _instrument: &InstrumentState<BotInstrumentData>,
+    ) -> Vec<OrderRequestCancel<ExchangeIndex, InstrumentIndex>> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug)]
@@ -48,6 +56,7 @@ pub struct StrategyRouter {
     strategies: HashMap<String, Box<dyn BotStrategy>>,
     pair_assignments: HashMap<(String, MarketKind), Vec<String>>,
     symbol_filters: HashMap<(String, MarketKind), SymbolFilter>,
+    live_open_positions: Arc<Mutex<HashSet<(String, MarketKind)>>>,
 }
 
 fn market_from_kind<T>(kind: &InstrumentKind<T>) -> MarketKind {
@@ -98,7 +107,12 @@ impl StrategyRouter {
             strategies,
             pair_assignments,
             symbol_filters,
+            live_open_positions: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn live_open_positions(&self) -> Arc<Mutex<HashSet<(String, MarketKind)>>> {
+        Arc::clone(&self.live_open_positions)
     }
 
     pub fn evaluate_instrument(
@@ -112,20 +126,21 @@ impl StrategyRouter {
             return Vec::new();
         };
 
-        let filter = self.symbol_filters.get(&key).copied();
+        let Some(f) = self.symbol_filters.get(&key).copied() else {
+            warn!(symbol = %key.0, market = ?key.1, "missing SymbolFilter; skipping order generation");
+            return Vec::new();
+        };
         let mut signals = Vec::new();
         for name in assigned {
             if let Some(strat) = self.strategies.get(name) {
                 for mut sig in strat.evaluate(instrument) {
-                    if let Some(f) = filter {
-                        sig.price = f.round_price(sig.price);
-                        sig.quantity = f.floor_qty(sig.quantity);
-                        if sig.quantity <= Decimal::ZERO
-                            || sig.price <= Decimal::ZERO
-                            || sig.price * sig.quantity < f.min_notional
-                        {
-                            continue;
-                        }
+                    sig.price = f.round_price(sig.price);
+                    sig.quantity = f.floor_qty(sig.quantity);
+                    if sig.quantity <= Decimal::ZERO
+                        || sig.price <= Decimal::ZERO
+                        || sig.price * sig.quantity < f.min_notional
+                    {
+                        continue;
                     }
                     signals.push(sig);
                 }
@@ -145,8 +160,22 @@ impl AlgoStrategy for StrategyRouter {
         impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
         impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
     ) {
+        let mut cancels = Vec::new();
         let mut opens = Vec::new();
+        let mut open_set = HashSet::new();
         for instrument in state.instruments.instruments(&InstrumentFilter::None) {
+            let sym = instrument.instrument.name_exchange.name().to_uppercase();
+            let market = market_from_kind(&instrument.instrument.kind);
+            if instrument.position.current.is_some() {
+                open_set.insert((sym.clone(), market));
+            }
+            if let Some(assigned) = self.pair_assignments.get(&(sym, market)) {
+                for name in assigned {
+                    if let Some(strat) = self.strategies.get(name) {
+                        cancels.extend(strat.cancel_orders(instrument));
+                    }
+                }
+            }
             for sig in self.evaluate_instrument(instrument) {
                 let tif = match sig.kind {
                     OrderKind::Market => barter_execution::order::TimeInForce::ImmediateOrCancel,
@@ -171,10 +200,8 @@ impl AlgoStrategy for StrategyRouter {
                 ));
             }
         }
-        (
-            std::iter::empty::<OrderRequestCancel<ExchangeIndex, InstrumentIndex>>(),
-            opens,
-        )
+        *self.live_open_positions.lock().unwrap() = open_set;
+        (cancels, opens)
     }
 }
 
@@ -194,9 +221,25 @@ impl ClosePositionsStrategy for StrategyRouter {
         AssetIndex: 'a,
         InstrumentIndex: 'a,
     {
-        close_open_positions_with_market_orders(&self.id, state, filter, |_| {
-            ClientOrderId::random()
-        })
+        let (cancels, raw_opens) =
+            close_open_positions_with_market_orders(&self.id, state, filter, |_| {
+                ClientOrderId::random()
+            });
+        let opens: Vec<_> = raw_opens
+            .into_iter()
+            .filter_map(|mut req| {
+                let inst = state.instruments.instrument_index(&req.key.instrument);
+                let key = (
+                    inst.instrument.name_exchange.name().to_uppercase(),
+                    market_from_kind(&inst.instrument.kind),
+                );
+                if let Some(f) = self.symbol_filters.get(&key) {
+                    req.state.quantity = f.floor_qty(req.state.quantity);
+                }
+                (req.state.quantity > Decimal::ZERO).then_some(req)
+            })
+            .collect();
+        (cancels, opens)
     }
 }
 
@@ -237,6 +280,14 @@ mod tests {
     use chrono::Utc;
     use rust_decimal_macros::dec;
 
+    fn default_filter() -> SymbolFilter {
+        SymbolFilter {
+            tick_size: dec!(0.01),
+            step_size: dec!(0.0001),
+            min_notional: dec!(5),
+        }
+    }
+
     #[test]
     fn test_router_dispatches_only_assigned_strategies_per_pair() {
         let universe = vec![PairEntry {
@@ -244,7 +295,9 @@ mod tests {
             market: MarketKind::Spot,
             strategies: vec!["grid".into()],
         }];
-        let router = StrategyRouter::new(&universe, dec!(50), HashMap::new());
+        let mut filters = HashMap::new();
+        filters.insert(("BTCUSDT".into(), MarketKind::Spot), default_filter());
+        let router = StrategyRouter::new(&universe, dec!(50), filters);
 
         let instruments = IndexedInstruments::new([Instrument::new(
             ExchangeId::BinanceSpot,
@@ -286,7 +339,10 @@ mod tests {
                 strategies: vec!["grid".into()],
             },
         ];
-        let router = StrategyRouter::new(&universe, dec!(50), HashMap::new());
+        let mut filters = HashMap::new();
+        filters.insert(("BTCUSDT".into(), MarketKind::Spot), default_filter());
+        filters.insert(("BTCUSDT".into(), MarketKind::Futures), default_filter());
+        let router = StrategyRouter::new(&universe, dec!(50), filters);
 
         let usdt = Asset::new_from_exchange("usdt");
         let instruments = IndexedInstruments::new([
@@ -401,6 +457,14 @@ mod tests {
         let strict_router = StrategyRouter::new(&universe, dec!(15.19), high_min_filters);
         assert!(
             strict_router
+                .evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)))
+                .is_empty()
+        );
+
+        // Missing SymbolFilter -> must skip rather than submitting unrounded orders
+        let no_filter_router = StrategyRouter::new(&universe, dec!(15.19), HashMap::new());
+        assert!(
+            no_filter_router
                 .evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)))
                 .is_empty()
         );

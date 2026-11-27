@@ -1,4 +1,4 @@
-use crate::config::{BotConfig, MarketKind, PairEntry, TradingMode};
+use crate::config::{BotConfig, MarketKind, PairEntry};
 use crate::execution::{
     BinanceExecutionConfig, futures::BinanceFuturesClient, spot::BinanceSpotClient,
 };
@@ -20,20 +20,51 @@ use barter::execution::builder::ExecutionBuilder;
 use barter::statistic::time::Daily;
 use barter::system::builder::{AuditMode, EngineFeedMode, SystemBuild};
 use barter_data::event::DataKind;
-use barter_execution::UnindexedAccountSnapshot;
-use barter_execution::balance::{AssetBalance, Balance};
 use barter_execution::client::ExecutionClient;
-use barter_execution::client::mock::MockExecutionConfig;
-use barter_instrument::asset::{QuoteAsset, name::AssetNameExchange};
-use barter_instrument::exchange::ExchangeId;
+use barter_execution::order::id::{OrderId, StrategyId};
+use barter_execution::trade::{AssetFees, Trade, TradeId};
+use barter_instrument::asset::QuoteAsset;
 use barter_instrument::instrument::{InstrumentIndex, kind::InstrumentKind};
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
-use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{info, warn};
+
+pub fn build_futures_execution_config(
+    config: &BotConfig,
+    symbols: Vec<String>,
+) -> BinanceExecutionConfig {
+    let api_key = config
+        .futures_api_key
+        .clone()
+        .or_else(|| config.api_key.clone())
+        .unwrap_or_default();
+    if config.futures_api_secret.is_some() {
+        BinanceExecutionConfig {
+            api_key,
+            api_secret: config.futures_api_secret.clone(),
+            private_key_path: None,
+            private_key_passphrase: None,
+            testnet: config.testnet,
+            futures_leverage: config.risk.futures_leverage,
+            futures_isolated: config.risk.futures_isolated,
+            symbols,
+        }
+    } else {
+        BinanceExecutionConfig {
+            api_key,
+            api_secret: config.api_secret.clone(),
+            private_key_path: config.private_key_path.clone(),
+            private_key_passphrase: config.private_key_passphrase.clone(),
+            testnet: config.testnet,
+            futures_leverage: config.risk.futures_leverage,
+            futures_isolated: config.risk.futures_isolated,
+            symbols,
+        }
+    }
+}
 
 pub struct UniverseSupervisor;
 
@@ -54,17 +85,13 @@ impl UniverseSupervisor {
             anyhow::bail!("universe is empty: configure at least one static_pair or enable scanner");
         }
 
-        let mut mock_usdt_balances: HashMap<ExchangeId, Decimal> = HashMap::from([
-            (ExchangeId::BinanceSpot, dec!(10_000)),
-            (ExchangeId::BinanceFuturesUsd, dec!(10_000)),
-        ]);
         let risk = BotRiskManager::new(config.risk.clone());
         let mut carried_positions: HashMap<(String, MarketKind), Position<QuoteAsset, InstrumentIndex>> =
             HashMap::new();
 
         loop {
             info!(
-                mode = ?config.mode,
+                testnet = config.testnet,
                 pairs = ?universe.iter().map(|p| format!("{}:{:?}", p.symbol, p.market)).collect::<Vec<_>>(),
                 "starting trading engine session"
             );
@@ -80,10 +107,6 @@ impl UniverseSupervisor {
                 .map(|p| p.symbol.to_uppercase())
                 .collect();
 
-            if config.mode == TradingMode::Mock {
-                validate_mock_universe(&futures_symbols)?;
-            }
-
             let instruments = scanner.build_indexed_instruments(&universe).await?;
             let symbol_filters = scanner.fetch_symbol_filters(&universe).await;
             let market_stream =
@@ -91,70 +114,44 @@ impl UniverseSupervisor {
                     .await?;
 
             let mut exec_builder = ExecutionBuilder::new(&instruments);
-            match config.mode {
-                TradingMode::Mock => {
-                    if !spot_symbols.is_empty() {
-                        let bal = mock_usdt_balances
-                            .get(&ExchangeId::BinanceSpot)
-                            .copied()
-                            .unwrap_or(dec!(10_000));
-                        exec_builder = exec_builder.add_mock(
-                            mock_config(ExchangeId::BinanceSpot, bal),
-                            LiveClock,
-                        )?;
+            let base_cfg = BinanceExecutionConfig {
+                api_key: config.api_key.clone().unwrap_or_default(),
+                api_secret: config.api_secret.clone(),
+                private_key_path: config.private_key_path.clone(),
+                private_key_passphrase: config.private_key_passphrase.clone(),
+                testnet: config.testnet,
+                futures_leverage: config.risk.futures_leverage,
+                futures_isolated: config.risk.futures_isolated,
+                symbols: Vec::new(),
+            };
+            if !spot_symbols.is_empty() {
+                let spot_cfg = BinanceExecutionConfig {
+                    symbols: spot_symbols.clone(),
+                    ..base_cfg.clone()
+                };
+                exec_builder = exec_builder
+                    .add_live::<BinanceSpotClient>(spot_cfg, Duration::from_secs(10))?;
+            }
+            let mut futures_client_opt: Option<BinanceFuturesClient> = None;
+            if !futures_symbols.is_empty() {
+                let fut_cfg = build_futures_execution_config(&config, futures_symbols.clone());
+                let futures_client = BinanceFuturesClient::new(fut_cfg.clone());
+                let lev_results: Vec<_> = stream::iter(futures_symbols.iter().cloned())
+                    .map(|sym| {
+                        let fc = futures_client.clone();
+                        async move { (sym.clone(), fc.configure_instrument_leverage(&sym).await) }
+                    })
+                    .buffer_unordered(4)
+                    .collect()
+                    .await;
+                for (sym, res) in lev_results {
+                    if let Err(err) = res {
+                        warn!(symbol = %sym, ?err, "failed to configure futures leverage");
                     }
                 }
-                TradingMode::Live => {
-                    let base_cfg = BinanceExecutionConfig {
-                        api_key: config.api_key.clone().unwrap_or_default(),
-                        api_secret: config.api_secret.clone(),
-                        private_key_path: config.private_key_path.clone(),
-                        private_key_passphrase: config.private_key_passphrase.clone(),
-                        testnet: config.testnet,
-                        futures_leverage: config.risk.futures_leverage,
-                        futures_isolated: config.risk.futures_isolated,
-                        symbols: Vec::new(),
-                    };
-                    if !spot_symbols.is_empty() {
-                        let spot_cfg = BinanceExecutionConfig {
-                            symbols: spot_symbols.clone(),
-                            ..base_cfg.clone()
-                        };
-                        exec_builder = exec_builder
-                            .add_live::<BinanceSpotClient>(spot_cfg, Duration::from_secs(10))?;
-                    }
-                    if !futures_symbols.is_empty() {
-                        let fut_cfg = BinanceExecutionConfig {
-                            api_key: config
-                                .futures_api_key
-                                .clone()
-                                .or_else(|| config.api_key.clone())
-                                .unwrap_or_default(),
-                            api_secret: config
-                                .futures_api_secret
-                                .clone()
-                                .or(config.api_secret.clone()),
-                            symbols: futures_symbols.clone(),
-                            ..base_cfg
-                        };
-                        let futures_client = BinanceFuturesClient::new(fut_cfg.clone());
-                        let lev_results: Vec<_> = stream::iter(futures_symbols.iter().cloned())
-                            .map(|sym| {
-                                let fc = futures_client.clone();
-                                async move { (sym.clone(), fc.configure_instrument_leverage(&sym).await) }
-                            })
-                            .buffer_unordered(4)
-                            .collect()
-                            .await;
-                        for (sym, res) in lev_results {
-                            if let Err(err) = res {
-                                warn!(symbol = %sym, ?err, "failed to configure futures leverage");
-                            }
-                        }
-                        exec_builder = exec_builder
-                            .add_live::<BinanceFuturesClient>(fut_cfg, Duration::from_secs(10))?;
-                    }
-                }
+                futures_client_opt = Some(futures_client);
+                exec_builder = exec_builder
+                    .add_live::<BinanceFuturesClient>(fut_cfg, Duration::from_secs(10))?;
             }
 
             let execution = exec_builder.build();
@@ -196,12 +193,45 @@ impl UniverseSupervisor {
                 }
             }
             restore_carried_positions(&mut state, &carried_positions);
+            if let Some(fc) = futures_client_opt.as_ref() {
+                if let Ok(live_fut_positions) = fc.fetch_positions_ws().await {
+                    for (sym, side, qty, entry_price) in live_fut_positions {
+                        if carried_positions.contains_key(&(sym.clone(), MarketKind::Futures))
+                            || entry_price <= rust_decimal::Decimal::ZERO
+                        {
+                            continue;
+                        }
+                        if let Some(inst) = state
+                            .instruments
+                            .instruments_mut(&InstrumentFilter::None)
+                            .find(|i| {
+                                matches!(i.instrument.kind, InstrumentKind::Perpetual(_))
+                                    && i.instrument.name_exchange.name().eq_ignore_ascii_case(&sym)
+                            })
+                        {
+                            let idx = inst.key;
+                            inst.position.current = Some(Position::from(&Trade {
+                                id: TradeId::new("sync"),
+                                order_id: OrderId::new("sync"),
+                                instrument: idx,
+                                strategy: StrategyId::new("sync"),
+                                time_exchange: Utc::now(),
+                                side,
+                                price: entry_price,
+                                quantity: qty,
+                                fees: AssetFees::quote_fees(dec!(0)),
+                            }));
+                        }
+                    }
+                }
+            }
 
             let strategy = StrategyRouter::new(
                 &universe,
                 config.risk.max_order_notional_usdt,
                 symbol_filters,
             );
+            let live_open_positions = strategy.live_open_positions();
             let engine = Engine::new(
                 LiveClock,
                 state,
@@ -237,7 +267,15 @@ impl UniverseSupervisor {
                         break LoopAction::Shutdown;
                     }
                     _ = scan_interval.tick(), if config.scanner.enabled => {
-                        match scanner.scan_universe(&config, &open_positions).await {
+                        let live_open_entries: Vec<PairEntry> = {
+                            let guard = live_open_positions.lock().unwrap();
+                            universe
+                                .iter()
+                                .filter(|p| guard.contains(&(p.symbol.to_uppercase(), p.market)))
+                                .cloned()
+                                .collect()
+                        };
+                        match scanner.scan_universe(&config, &live_open_entries).await {
                             Ok(next_universe) if !next_universe.is_empty() => {
                                 if universe_keys(&next_universe) != universe_keys(&universe) {
                                     info!("universe changed, scheduling graceful engine reload");
@@ -253,6 +291,34 @@ impl UniverseSupervisor {
                 }
             };
 
+            match &action {
+                LoopAction::Shutdown => {
+                    system.cancel_orders(InstrumentFilter::None);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                LoopAction::Reload(next_universe) => {
+                    let next_keys = universe_keys(next_universe);
+                    let leaving: Vec<InstrumentIndex> = instruments
+                        .instruments()
+                        .iter()
+                        .filter_map(|k| {
+                            let sym = k.value.name_exchange.name().to_uppercase();
+                            let market = match k.value.kind {
+                                InstrumentKind::Perpetual(_) => MarketKind::Futures,
+                                _ => MarketKind::Spot,
+                            };
+                            (!next_keys.contains(&(sym, market))).then_some(k.key)
+                        })
+                        .collect();
+                    if !leaving.is_empty() {
+                        system.cancel_orders(InstrumentFilter::Instruments(
+                            barter_integration::collection::one_or_many::OneOrMany::Many(leaving),
+                        ));
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+
             let (engine_final, _audit) = system.shutdown().await?;
             let summary = engine_final
                 .trading_summary_generator(dec!(0.05))
@@ -262,13 +328,6 @@ impl UniverseSupervisor {
             match action {
                 LoopAction::Shutdown => return Ok(()),
                 LoopAction::Reload(next_universe) => {
-                    for (asset_key, asset_state) in &engine_final.state.assets.0 {
-                        if asset_key.asset.name().eq_ignore_ascii_case("usdt") {
-                            if let Some(bal) = &asset_state.balance {
-                                mock_usdt_balances.insert(asset_key.exchange, bal.value.total);
-                            }
-                        }
-                    }
                     carried_positions = extract_carried_positions(&engine_final.state);
                     open_positions = extract_open_position_pairs(&engine_final, &universe);
                     universe = merge_universe(&config.static_pairs, &open_positions, &next_universe);
@@ -320,16 +379,6 @@ fn extract_open_position_pairs<Clock, ExTxs, Strat, Risk>(
     out
 }
 
-fn validate_mock_universe(futures_symbols: &[String]) -> Result<()> {
-    if !futures_symbols.is_empty() {
-        anyhow::bail!(
-            "mode = \"mock\" only supports Spot pairs (barter MockExchange does not support Futures/Perpetual {:?}). Remove Futures pairs or set mode = \"live\" with BINANCE_TESTNET=true.",
-            futures_symbols
-        );
-    }
-    Ok(())
-}
-
 fn extract_carried_positions(
     state: &EngineState<DefaultGlobalData, BotInstrumentData>,
 ) -> HashMap<(String, MarketKind), Position<QuoteAsset, InstrumentIndex>> {
@@ -368,33 +417,59 @@ fn restore_carried_positions(
     }
 }
 
-fn mock_config(exchange: ExchangeId, initial_usdt: Decimal) -> MockExecutionConfig {
-    let snapshot = UnindexedAccountSnapshot::new(
-        exchange,
-        vec![AssetBalance::new(
-            AssetNameExchange::new("usdt"),
-            Balance::new(initial_usdt, initial_usdt),
-            Utc::now(),
-        )],
-        Vec::new(),
-    );
-    MockExecutionConfig::new(exchange, snapshot, 50, dec!(0.001))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barter_execution::order::id::{OrderId, StrategyId};
-    use barter_execution::trade::{AssetFees, Trade, TradeId};
     use barter_instrument::{
         Side, Underlying,
         asset::Asset,
+        exchange::ExchangeId,
         index::IndexedInstruments,
         instrument::{
             Instrument, name::InstrumentNameExchange, name::InstrumentNameInternal,
             quote::InstrumentQuoteAsset,
         },
     };
+    use chrono::Utc;
+
+    #[test]
+    fn test_build_futures_execution_config_clears_spot_ed25519_when_futures_hmac_set() {
+        use crate::config::{RiskConfig, ScannerConfig};
+        use rust_decimal_macros::dec;
+        let cfg = BotConfig {
+            testnet: true,
+            api_key: Some("spot-ed-key".into()),
+            api_secret: None,
+            private_key_path: Some("./keys/spot.pem".into()),
+            private_key_passphrase: Some("pass".into()),
+            futures_api_key: Some("fut-hmac-key".into()),
+            futures_api_secret: Some("fut-hmac-secret".into()),
+            static_pairs: Vec::new(),
+            scanner: ScannerConfig {
+                enabled: false,
+                interval_secs: 300,
+                min_quote_volume_usdt: dec!(0),
+                min_abs_price_change_pct: dec!(0),
+                max_dynamic_pairs: 1,
+                markets: vec![MarketKind::Futures],
+                dynamic_strategies: vec!["grid".into()],
+            },
+            risk: RiskConfig {
+                max_order_notional_usdt: dec!(100),
+                max_position_notional_usdt: dec!(200),
+                max_open_positions: 2,
+                max_daily_drawdown_pct: dec!(5),
+                futures_leverage: 3,
+                futures_isolated: true,
+            },
+            candle_interval_secs: 60,
+        };
+        let fut = build_futures_execution_config(&cfg, vec!["BTCUSDT".into()]);
+        assert_eq!(fut.api_key, "fut-hmac-key");
+        assert_eq!(fut.api_secret.as_deref(), Some("fut-hmac-secret"));
+        assert!(fut.private_key_path.is_none());
+        assert!(fut.private_key_passphrase.is_none());
+    }
 
     fn make_spot_instruments(syms: &[&str]) -> IndexedInstruments {
         IndexedInstruments::new(syms.iter().map(|s| {
@@ -409,12 +484,6 @@ mod tests {
                 None,
             )
         }))
-    }
-
-    #[test]
-    fn test_validate_mock_universe_rejects_futures() {
-        assert!(validate_mock_universe(&[]).is_ok());
-        assert!(validate_mock_universe(&["BTCUSDT".into()]).is_err());
     }
 
     #[test]

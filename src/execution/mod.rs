@@ -25,13 +25,39 @@ use chrono::{DateTime, Utc};
 use ::futures::stream::BoxStream;
 use rust_decimal::Decimal;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     str::FromStr,
+    sync::Mutex,
     time::Duration,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, warn};
+
+#[derive(Debug, Default)]
+pub struct TerminalOrderTracker {
+    inner: Mutex<(VecDeque<ClientOrderId>, HashSet<ClientOrderId>)>,
+}
+
+impl TerminalOrderTracker {
+    const MAX_ENTRIES: usize = 512;
+
+    pub fn record_terminal(&self, cid: ClientOrderId) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.1.insert(cid.clone()) {
+            guard.0.push_back(cid);
+            while guard.0.len() > Self::MAX_ENTRIES {
+                if let Some(old) = guard.0.pop_front() {
+                    guard.1.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub fn is_terminal(&self, cid: &ClientOrderId) -> bool {
+        self.inner.lock().unwrap().1.contains(cid)
+    }
+}
 
 #[derive(Clone)]
 pub struct BinanceExecutionConfig {
@@ -260,6 +286,82 @@ pub fn build_open_result(
     Open::new(oid, time, filled)
 }
 
+pub fn classify_open_response(
+    status: Option<&str>,
+    order_id: Option<i64>,
+    executed_qty: Option<&str>,
+    orig_qty: Decimal,
+    ts_ms: Option<i64>,
+    key: &OrderKey<ExchangeId, InstrumentNameExchange>,
+) -> Result<Open, UnindexedOrderError> {
+    if matches!(
+        status,
+        Some("EXPIRED" | "EXPIRED_IN_MATCH" | "CANCELED" | "REJECTED")
+    ) {
+        return Err(classify_order_error(format!(
+            "order immediately {}",
+            status.unwrap_or("REJECTED")
+        )));
+    }
+    let mut open = build_open_result(order_id, executed_qty, ts_ms, key);
+    if status == Some("FILLED") && open.filled_quantity < orig_qty {
+        open.filled_quantity = orig_qty;
+    }
+    Ok(open)
+}
+
+pub fn diff_disappeared_orders(
+    prev: &HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>>,
+    current: &[Order<ExchangeId, InstrumentNameExchange, Open>],
+) -> Vec<
+    Order<
+        ExchangeId,
+        InstrumentNameExchange,
+        OrderState<AssetNameExchange, InstrumentNameExchange>,
+    >,
+> {
+    let current_cids: HashSet<&ClientOrderId> = current.iter().map(|o| &o.key.cid).collect();
+    prev.iter()
+        .filter(|(cid, _)| !current_cids.contains(cid))
+        .map(|(_, ord)| {
+            Order::new(
+                ord.key.clone(),
+                ord.side,
+                ord.price,
+                ord.quantity,
+                ord.kind,
+                ord.time_in_force,
+                OrderState::Inactive(InactiveOrderState::Expired),
+            )
+        })
+        .collect()
+}
+
+pub fn filter_new_trades(
+    mut trades: Vec<Trade<QuoteAsset, InstrumentNameExchange>>,
+    cursors: &mut HashMap<InstrumentNameExchange, (DateTime<Utc>, HashSet<TradeId>)>,
+    default_since: DateTime<Utc>,
+) -> Vec<Trade<QuoteAsset, InstrumentNameExchange>> {
+    trades.sort_by(|a, b| a.time_exchange.cmp(&b.time_exchange).then_with(|| a.id.0.cmp(&b.id.0)));
+    let mut out = Vec::new();
+    for trade in trades {
+        let (since, seen) = cursors
+            .entry(trade.instrument.clone())
+            .or_insert_with(|| (default_since, HashSet::new()));
+        if trade.time_exchange > *since {
+            *since = trade.time_exchange;
+            seen.clear();
+        }
+        if trade.time_exchange == *since && !seen.insert(trade.id.clone()) {
+            continue;
+        }
+        if trade.time_exchange >= *since {
+            out.push(trade);
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn parse_order_snapshot(
     exchange: ExchangeId,
@@ -397,8 +499,11 @@ where
     tokio::spawn(async move {
         // shortcut: REST polling every 5s instead of User Data Stream WebSocket; upgrade to WS listenKey if sub-second fill latency is needed.
         let mut interval = tokio::time::interval(Duration::from_secs(5));
-        let mut since = Utc::now();
-        let mut seen_trades: HashSet<TradeId> = HashSet::new();
+        let global_since = Utc::now();
+        let mut trade_cursors: HashMap<InstrumentNameExchange, (DateTime<Utc>, HashSet<TradeId>)> =
+            HashMap::new();
+        let mut prev_open: HashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Open>> =
+            HashMap::new();
 
         loop {
             interval.tick().await;
@@ -407,6 +512,37 @@ where
             }
             match fetch_snapshot().await {
                 Ok(snapshot) => {
+                    let current_open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>> = snapshot
+                        .instruments
+                        .iter()
+                        .flat_map(|inst| inst.orders.iter())
+                        .filter_map(|ord| match &ord.state {
+                            OrderState::Active(ActiveOrderState::Open(open)) => Some(Order::new(
+                                ord.key.clone(),
+                                ord.side,
+                                ord.price,
+                                ord.quantity,
+                                ord.kind,
+                                ord.time_in_force,
+                                open.clone(),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    for disappeared in diff_disappeared_orders(&prev_open, &current_open) {
+                        let ev = AccountEvent::new(
+                            exchange,
+                            AccountEventKind::OrderSnapshot(barter_integration::collection::snapshot::Snapshot(disappeared)),
+                        );
+                        if tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    prev_open = current_open
+                        .into_iter()
+                        .map(|o| (o.key.cid.clone(), o))
+                        .collect();
+
                     let event = AccountEvent::new(exchange, AccountEventKind::Snapshot(snapshot));
                     if tx.send(event).is_err() {
                         break;
@@ -417,22 +553,17 @@ where
                 }
             }
 
-            match fetch_trades(since).await {
+            let poll_since = trade_cursors
+                .values()
+                .map(|(ts, _)| *ts)
+                .min()
+                .unwrap_or(global_since);
+            match fetch_trades(poll_since).await {
                 Ok(trades) => {
-                    for trade in trades {
-                        if trade.time_exchange > since {
-                            since = trade.time_exchange;
-                            seen_trades.clear();
-                        }
-                        if trade.time_exchange == since && !seen_trades.insert(trade.id.clone()) {
-                            continue;
-                        }
-                        if trade.time_exchange >= since {
-                            let event =
-                                AccountEvent::new(exchange, AccountEventKind::Trade(trade));
-                            if tx.send(event).is_err() {
-                                return;
-                            }
+                    for trade in filter_new_trades(trades, &mut trade_cursors, global_since) {
+                        let event = AccountEvent::new(exchange, AccountEventKind::Trade(trade));
+                        if tx.send(event).is_err() {
+                            return;
                         }
                     }
                 }
@@ -588,5 +719,96 @@ mod tests {
         assert!(!dbg_ed.contains("ws-key-123"));
         assert!(!dbg_ed.contains("pass-999"));
         assert!(dbg_ed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_classify_open_response_handles_terminal_statuses_and_filled() {
+        use rust_decimal_macros::dec;
+        let key = OrderKey::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameExchange::new("BTCUSDT"),
+            StrategyId::new("s"),
+            ClientOrderId::new("cid-1"),
+        );
+        assert!(classify_open_response(Some("EXPIRED"), Some(1), Some("0"), dec!(1), None, &key).is_err());
+        assert!(classify_open_response(Some("CANCELED"), Some(1), Some("0"), dec!(1), None, &key).is_err());
+        assert!(classify_open_response(Some("REJECTED"), Some(1), Some("0"), dec!(1), None, &key).is_err());
+
+        let filled = classify_open_response(Some("FILLED"), Some(2), Some("0"), dec!(0.5), None, &key)
+            .expect("FILLED should normalize filled_quantity to orig_qty");
+        assert_eq!(filled.filled_quantity, dec!(0.5));
+    }
+
+    #[test]
+    fn test_terminal_order_tracker_prevents_ghost_reinsertion() {
+        let tracker = TerminalOrderTracker::default();
+        let cid = ClientOrderId::new("cid-race");
+        assert!(!tracker.is_terminal(&cid));
+        tracker.record_terminal(cid.clone());
+        assert!(tracker.is_terminal(&cid));
+    }
+
+    #[test]
+    fn test_diff_disappeared_orders_emits_inactive_snapshots() {
+        use rust_decimal_macros::dec;
+        let cid1 = ClientOrderId::new("o1");
+        let cid2 = ClientOrderId::new("o2");
+        let make_ord = |cid: &ClientOrderId| {
+            Order::new(
+                OrderKey::new(
+                    ExchangeId::BinanceSpot,
+                    InstrumentNameExchange::new("BTCUSDT"),
+                    StrategyId::new("s"),
+                    cid.clone(),
+                ),
+                Side::Buy,
+                dec!(50000),
+                dec!(0.1),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                Open::new(OrderId::new("1"), Utc::now(), dec!(0)),
+            )
+        };
+        let mut prev = HashMap::new();
+        prev.insert(cid1.clone(), make_ord(&cid1));
+        prev.insert(cid2.clone(), make_ord(&cid2));
+        let current = vec![make_ord(&cid2)];
+        let disappeared = diff_disappeared_orders(&prev, &current);
+        assert_eq!(disappeared.len(), 1);
+        assert_eq!(disappeared[0].key.cid, cid1);
+        assert!(matches!(disappeared[0].state, OrderState::Inactive(InactiveOrderState::Expired)));
+    }
+
+    #[test]
+    fn test_filter_new_trades_preserves_unsorted_multi_symbol_trades() {
+        use rust_decimal_macros::dec;
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = DateTime::from_timestamp(1_700_000_005, 0).unwrap();
+        let t2 = DateTime::from_timestamp(1_700_000_002, 0).unwrap();
+        let make_tr = |id: &str, sym: &str, ts: DateTime<Utc>| Trade {
+            id: TradeId::new(id),
+            order_id: OrderId::new("o"),
+            instrument: InstrumentNameExchange::new(sym),
+            strategy: StrategyId::new("s"),
+            time_exchange: ts,
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1),
+            fees: AssetFees::quote_fees(dec!(0)),
+        };
+        let mut cursors = HashMap::new();
+        // Symbol A at t1 (1005) appears BEFORE Symbol B at t2 (1002)
+        let batch = vec![
+            make_tr("a1", "BTCUSDT", t1),
+            make_tr("b1", "ETHUSDT", t2),
+        ];
+        let out = filter_new_trades(batch, &mut cursors, t0);
+        assert_eq!(out.len(), 2);
+        // Repeating the same batch must deduplicate both
+        let dup = vec![
+            make_tr("a1", "BTCUSDT", t1),
+            make_tr("b1", "ETHUSDT", t2),
+        ];
+        assert!(filter_new_trades(dup, &mut cursors, t0).is_empty());
     }
 }

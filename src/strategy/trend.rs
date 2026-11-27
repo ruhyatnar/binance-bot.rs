@@ -50,12 +50,13 @@ impl BotStrategy for TrendMomentumStrategy {
             return Vec::new();
         };
 
-        // Avoid spamming if there are already active orders
-        if instrument.orders.0.values().next().is_some() {
+        // Avoid spamming if this strategy already has active orders
+        let my_id = self.id();
+        if instrument.orders.0.values().any(|o| o.key.strategy == my_id) {
             return Vec::new();
         }
 
-        let qty = (self.order_notional_usdt / price).round_dp(6);
+        let qty = self.order_notional_usdt / price;
         if qty <= Decimal::ZERO {
             return Vec::new();
         }
