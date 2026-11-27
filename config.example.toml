@@ -4,11 +4,11 @@ candle_interval_secs = 60
 [[static_pairs]]
 symbol = "BTCUSDT"
 market = "spot"
-strategies = ["grid", "smart_dca"]
+strategies = ["trend_momentum", "smart_dca"]
 
 [[static_pairs]]
 symbol = "ETHUSDT"
-market = "futures"
+market = "spot"
 strategies = ["trend_momentum"]
 
 [scanner]
@@ -17,7 +17,7 @@ interval_secs = 300
 min_quote_volume_usdt = "5000000"
 min_abs_price_change_pct = "2.5"
 max_dynamic_pairs = 5
-markets = ["spot", "futures"]
+markets = ["spot"]
 dynamic_strategies = ["trend_momentum"]
 
 [risk]

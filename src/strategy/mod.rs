@@ -344,4 +344,65 @@ mod tests {
         assert!(!spot_sigs.is_empty());
         assert!(!fut_sigs.is_empty());
     }
+
+    #[test]
+    fn test_router_applies_symbol_filter_rounding_and_rejects_below_min_notional() {
+        let universe = vec![PairEntry {
+            symbol: "BTCUSDT".into(),
+            market: MarketKind::Spot,
+            strategies: vec!["smart_dca".into()],
+        }];
+        let mut filters = HashMap::new();
+        filters.insert(
+            ("BTCUSDT".into(), MarketKind::Spot),
+            SymbolFilter {
+                tick_size: dec!(0.1),
+                step_size: dec!(0.01),
+                min_notional: dec!(10),
+            },
+        );
+        let router = StrategyRouter::new(&universe, dec!(15.19), filters);
+
+        let instruments = IndexedInstruments::new([Instrument::new(
+            ExchangeId::BinanceSpot,
+            InstrumentNameInternal::new("binance_spot_btc_usdt"),
+            InstrumentNameExchange::new("BTCUSDT"),
+            Underlying::new(Asset::new_from_exchange("btc"), Asset::new_from_exchange("usdt")),
+            InstrumentQuoteAsset::UnderlyingQuote,
+            InstrumentKind::Spot,
+            None,
+        )]);
+        let mut state = EngineStateBuilder::new(&instruments, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(0))
+            .data
+            .candles
+            .update(Utc::now(), dec!(100.14), dec!(1));
+
+        let signals = router.evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)));
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].price, dec!(100.1));
+        assert_eq!(signals[0].quantity, dec!(0.15));
+
+        // Now set min_notional higher than 15.19 -> signal must be filtered out
+        let mut high_min_filters = HashMap::new();
+        high_min_filters.insert(
+            ("BTCUSDT".into(), MarketKind::Spot),
+            SymbolFilter {
+                tick_size: dec!(0.1),
+                step_size: dec!(0.01),
+                min_notional: dec!(25),
+            },
+        );
+        let strict_router = StrategyRouter::new(&universe, dec!(15.19), high_min_filters);
+        assert!(
+            strict_router
+                .evaluate_instrument(state.instruments.instrument_index(&InstrumentIndex(0)))
+                .is_empty()
+        );
+    }
 }

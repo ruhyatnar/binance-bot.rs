@@ -1,7 +1,8 @@
 use crate::execution::{
-    BinanceExecutionConfig, build_account_snapshot, build_rest_config, build_ws_api_config,
-    cancel_error, cancel_ok, clone_order_key, parse_dec, parse_open_order, resolve_cancel_id,
-    socket_order_err, spawn_account_poller,
+    BinanceExecutionConfig, build_account_snapshot, build_open_result, build_rest_config,
+    build_ws_api_config, cancel_error, cancel_ok, classify_order_error, clone_order_key,
+    is_transport_error, parse_dec, parse_open_order, parse_order_snapshot, parse_trade_row,
+    resolve_cancel_id, spawn_account_poller,
 };
 use barter_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
@@ -10,11 +11,10 @@ use barter_execution::{
     error::UnindexedClientError,
     order::{
         Order, OrderKind, TimeInForce,
-        id::{OrderId, StrategyId},
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
-        state::Open,
+        state::{Open, OrderState},
     },
-    trade::{AssetFees, Trade, TradeId},
+    trade::Trade,
 };
 use barter_instrument::{
     Side,
@@ -38,7 +38,7 @@ use binance_sdk::spot::{
 };
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
-use rust_decimal::Decimal;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
@@ -88,9 +88,35 @@ impl BinanceSpotClient {
         Ok(conn)
     }
 
+    async fn clear_ws_if_transport(&self, err_msg: &str) {
+        if is_transport_error(err_msg) {
+            *self.ws.lock().await = None;
+        }
+    }
+
+    fn map_balance_row(
+        asset: Option<String>,
+        free: Option<&str>,
+        locked: Option<&str>,
+        wanted: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Option<AssetBalance<AssetNameExchange>> {
+        let asset_name = asset?;
+        if !wanted.is_empty() && !wanted.contains(&asset_name.to_uppercase()) {
+            return None;
+        }
+        let f = parse_dec(free);
+        let l = parse_dec(locked);
+        Some(AssetBalance::new(
+            AssetNameExchange::new(asset_name.to_lowercase()),
+            Balance::new(f + l, f),
+            now,
+        ))
+    }
+
     async fn fetch_balances_rest(
         &self,
-        wanted: &[String],
+        wanted: &HashSet<String>,
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
         let resp = self
             .rest
@@ -103,27 +129,19 @@ impl BinanceSpotClient {
             .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
 
         let now = Utc::now();
-        let mut out = Vec::new();
-        for b in data.balances.unwrap_or_default() {
-            let Some(asset_name) = b.asset else { continue };
-            let upper = asset_name.to_uppercase();
-            if !wanted.is_empty() && !wanted.contains(&upper) {
-                continue;
-            }
-            let free = parse_dec(b.free.as_deref());
-            let locked = parse_dec(b.locked.as_deref());
-            out.push(AssetBalance::new(
-                AssetNameExchange::new(asset_name.to_lowercase()),
-                Balance::new(free + locked, free),
-                now,
-            ));
-        }
-        Ok(out)
+        Ok(data
+            .balances
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|b| {
+                Self::map_balance_row(b.asset, b.free.as_deref(), b.locked.as_deref(), wanted, now)
+            })
+            .collect())
     }
 
     async fn fetch_open_orders_rest(
         &self,
-        wanted: &[String],
+        wanted: &HashSet<String>,
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
         let resp = self
             .rest
@@ -178,31 +196,20 @@ impl BinanceSpotClient {
                 .map_err(|e| UnindexedClientError::AccountSnapshot(e.to_string()))?;
 
             for t in items {
-                let price = parse_dec(t.price.as_deref());
-                let quantity = parse_dec(t.qty.as_deref());
-                if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
-                    continue;
+                let symbol = t.symbol.unwrap_or_else(|| sym.clone());
+                if let Some(tr) = parse_trade_row(
+                    t.id,
+                    t.order_id,
+                    symbol,
+                    t.time,
+                    t.is_buyer == Some(true),
+                    t.price.as_deref(),
+                    t.qty.as_deref(),
+                    t.commission.as_deref(),
+                    t.commission_asset.as_deref(),
+                ) {
+                    out.push(tr);
                 }
-                let time_exchange = t
-                    .time
-                    .and_then(DateTime::from_timestamp_millis)
-                    .unwrap_or_else(Utc::now);
-                let side = if t.is_buyer == Some(true) {
-                    Side::Buy
-                } else {
-                    Side::Sell
-                };
-                out.push(Trade {
-                    id: TradeId::new(t.id.map(|v| v.to_string()).unwrap_or_default()),
-                    order_id: OrderId::new(t.order_id.map(|v| v.to_string()).unwrap_or_default()),
-                    instrument: InstrumentNameExchange::new(t.symbol.unwrap_or_else(|| sym.clone())),
-                    strategy: StrategyId::new("unknown"),
-                    time_exchange,
-                    side,
-                    price,
-                    quantity,
-                    fees: AssetFees::quote_fees(parse_dec(t.commission.as_deref())),
-                });
             }
         }
         Ok(out)
@@ -215,33 +222,39 @@ pub fn parse_spot_execution_report_trade(
     if rep.x.as_deref() != Some("TRADE") {
         return None;
     }
-    let price = parse_dec(rep.l_uppercase.as_deref());
-    let quantity = parse_dec(rep.l.as_deref());
-    if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
-        return None;
-    }
     let symbol = rep.s.clone()?;
-    let side = match rep.s_uppercase.as_deref() {
-        Some("SELL") => Side::Sell,
-        _ => Side::Buy,
-    };
-    let time_exchange = rep
-        .t_uppercase
-        .or(rep.e_uppercase)
-        .and_then(DateTime::from_timestamp_millis)
-        .unwrap_or_else(Utc::now);
+    parse_trade_row(
+        rep.t,
+        rep.i,
+        symbol,
+        rep.t_uppercase.or(rep.e_uppercase),
+        rep.s_uppercase.as_deref() != Some("SELL"),
+        rep.l_uppercase.as_deref(),
+        rep.l.as_deref(),
+        rep.n.as_deref(),
+        rep.n_uppercase.as_ref().and_then(|o| o.as_deref()),
+    )
+}
 
-    Some(Trade {
-        id: TradeId::new(rep.t.map(|v| v.to_string()).unwrap_or_default()),
-        order_id: OrderId::new(rep.i.map(|v| v.to_string()).unwrap_or_default()),
-        instrument: InstrumentNameExchange::new(symbol),
-        strategy: StrategyId::new("unknown"),
-        time_exchange,
-        side,
-        price,
-        quantity,
-        fees: AssetFees::quote_fees(parse_dec(rep.n.as_deref())),
-    })
+pub fn parse_spot_execution_report_order(
+    rep: &ExecutionReport,
+) -> Option<Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>>
+{
+    parse_order_snapshot(
+        ExchangeId::BinanceSpot,
+        rep.s.clone(),
+        rep.c.clone(),
+        rep.c_uppercase.clone(),
+        rep.i,
+        rep.s_uppercase.as_deref(),
+        rep.o.as_deref(),
+        rep.p.as_deref(),
+        rep.q.as_deref(),
+        rep.z.as_deref(),
+        rep.x_uppercase.as_deref(),
+        rep.r.as_deref(),
+        rep.t_uppercase.or(rep.e_uppercase),
+    )
 }
 
 impl ExecutionClient for BinanceSpotClient {
@@ -299,7 +312,7 @@ impl ExecutionClient for BinanceSpotClient {
                         ));
                     }
 
-                    let wanted_assets: Vec<String> =
+                    let wanted_assets: HashSet<String> =
                         assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
                     let tx_msg = tx.clone();
                     uds_stream.on_message(move |event| match event {
@@ -310,6 +323,12 @@ impl ExecutionClient for BinanceSpotClient {
                                     AccountEventKind::Trade(trade),
                                 ));
                             }
+                            if let Some(order) = parse_spot_execution_report_order(&rep) {
+                                let _ = tx_msg.send(AccountEvent::new(
+                                    Self::EXCHANGE,
+                                    AccountEventKind::OrderSnapshot(Snapshot(order)),
+                                ));
+                            }
                         }
                         UserDataStreamEventsResponse::OutboundAccountPosition(pos) => {
                             let now = pos
@@ -317,23 +336,18 @@ impl ExecutionClient for BinanceSpotClient {
                                 .and_then(DateTime::from_timestamp_millis)
                                 .unwrap_or_else(Utc::now);
                             for b in pos.b_uppercase.unwrap_or_default() {
-                                let Some(asset_name) = b.a else { continue };
-                                if !wanted_assets.is_empty()
-                                    && !wanted_assets.contains(&asset_name.to_uppercase())
-                                {
-                                    continue;
-                                }
-                                let free = parse_dec(b.f.as_deref());
-                                let locked = parse_dec(b.l.as_deref());
-                                let bal = AssetBalance::new(
-                                    AssetNameExchange::new(asset_name.to_lowercase()),
-                                    Balance::new(free + locked, free),
+                                if let Some(bal) = Self::map_balance_row(
+                                    b.a,
+                                    b.f.as_deref(),
+                                    b.l.as_deref(),
+                                    &wanted_assets,
                                     now,
-                                );
-                                let _ = tx_msg.send(AccountEvent::new(
-                                    Self::EXCHANGE,
-                                    AccountEventKind::BalanceSnapshot(Snapshot(bal)),
-                                ));
+                                ) {
+                                    let _ = tx_msg.send(AccountEvent::new(
+                                        Self::EXCHANGE,
+                                        AccountEventKind::BalanceSnapshot(Snapshot(bal)),
+                                    ));
+                                }
                             }
                         }
                         _ => {}
@@ -415,9 +429,17 @@ impl ExecutionClient for BinanceSpotClient {
             return match ws.order_cancel(params).await {
                 Ok(resp) => match resp.data() {
                     Ok(data) => Some(cancel_ok(key, data.order_id)),
-                    Err(e) => Some(cancel_error(key, e)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.clear_ws_if_transport(&msg).await;
+                        Some(cancel_error(key, msg))
+                    }
                 },
-                Err(e) => Some(cancel_error(key, e)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.clear_ws_if_transport(&msg).await;
+                    Some(cancel_error(key, msg))
+                }
             };
         }
 
@@ -481,24 +503,25 @@ impl ExecutionClient for BinanceSpotClient {
             match builder.build() {
                 Ok(params) => match ws.order_place(params).await {
                     Ok(resp) => match resp.data() {
-                        Ok(data) => {
-                            let order_id = OrderId::new(
-                                data.order_id
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| key.cid.0.to_string()),
-                            );
-                            let filled = parse_dec(data.executed_qty.as_deref());
-                            let time = data
-                                .transact_time
-                                .and_then(DateTime::from_timestamp_millis)
-                                .unwrap_or_else(Utc::now);
-                            Ok(Open::new(order_id, time, filled))
+                        Ok(data) => Ok(build_open_result(
+                            data.order_id,
+                            data.executed_qty.as_deref(),
+                            data.transact_time,
+                            &key,
+                        )),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            self.clear_ws_if_transport(&msg).await;
+                            Err(classify_order_error(msg))
                         }
-                        Err(e) => Err(socket_order_err(e)),
                     },
-                    Err(e) => Err(socket_order_err(e)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.clear_ws_if_transport(&msg).await;
+                        Err(classify_order_error(msg))
+                    }
                 },
-                Err(e) => Err(socket_order_err(e)),
+                Err(e) => Err(classify_order_error(e)),
             }
         } else {
             warn!(symbol = %symbol, "Spot WS unavailable for open_order, falling back to REST");
@@ -528,24 +551,17 @@ impl ExecutionClient for BinanceSpotClient {
             match builder.build() {
                 Ok(params) => match self.rest.new_order(params).await {
                     Ok(resp) => match resp.data().await {
-                        Ok(data) => {
-                            let order_id = OrderId::new(
-                                data.order_id
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| key.cid.0.to_string()),
-                            );
-                            let filled = parse_dec(data.executed_qty.as_deref());
-                            let time = data
-                                .transact_time
-                                .and_then(DateTime::from_timestamp_millis)
-                                .unwrap_or_else(Utc::now);
-                            Ok(Open::new(order_id, time, filled))
-                        }
-                        Err(e) => Err(socket_order_err(e)),
+                        Ok(data) => Ok(build_open_result(
+                            data.order_id,
+                            data.executed_qty.as_deref(),
+                            data.transact_time,
+                            &key,
+                        )),
+                        Err(e) => Err(classify_order_error(e)),
                     },
-                    Err(e) => Err(socket_order_err(e)),
+                    Err(e) => Err(classify_order_error(e)),
                 },
-                Err(e) => Err(socket_order_err(e)),
+                Err(e) => Err(classify_order_error(e)),
             }
         };
 
@@ -564,27 +580,25 @@ impl ExecutionClient for BinanceSpotClient {
         &self,
         assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
-        let wanted: Vec<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
+        let wanted: HashSet<String> = assets.iter().map(|a| a.as_ref().to_uppercase()).collect();
         if let Ok(ws) = self.get_ws().await {
             if let Ok(resp) = ws.account_status(AccountStatusParams::default()).await {
                 if let Ok(data) = resp.data() {
                     let now = Utc::now();
-                    let mut out = Vec::new();
-                    for b in data.balances.unwrap_or_default() {
-                        let Some(asset_name) = b.asset else { continue };
-                        let upper = asset_name.to_uppercase();
-                        if !wanted.is_empty() && !wanted.contains(&upper) {
-                            continue;
-                        }
-                        let free = parse_dec(b.free.as_deref());
-                        let locked = parse_dec(b.locked.as_deref());
-                        out.push(AssetBalance::new(
-                            AssetNameExchange::new(asset_name.to_lowercase()),
-                            Balance::new(free + locked, free),
-                            now,
-                        ));
-                    }
-                    return Ok(out);
+                    return Ok(data
+                        .balances
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|b| {
+                            Self::map_balance_row(
+                                b.asset,
+                                b.free.as_deref(),
+                                b.locked.as_deref(),
+                                &wanted,
+                                now,
+                            )
+                        })
+                        .collect());
                 }
             }
             warn!("Spot WS account_status failed, falling back to REST");
@@ -596,7 +610,7 @@ impl ExecutionClient for BinanceSpotClient {
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
-        let wanted: Vec<String> = instruments
+        let wanted: HashSet<String> = instruments
             .iter()
             .map(|i| i.name().to_uppercase())
             .collect();
@@ -658,35 +672,20 @@ impl ExecutionClient for BinanceSpotClient {
                     break;
                 };
                 for t in items {
-                    let price = parse_dec(t.price.as_deref());
-                    let quantity = parse_dec(t.qty.as_deref());
-                    if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
-                        continue;
+                    let symbol = t.symbol.unwrap_or_else(|| sym.clone());
+                    if let Some(tr) = parse_trade_row(
+                        t.id,
+                        t.order_id,
+                        symbol,
+                        t.time,
+                        t.is_buyer == Some(true),
+                        t.price.as_deref(),
+                        t.qty.as_deref(),
+                        t.commission.as_deref(),
+                        t.commission_asset.as_deref(),
+                    ) {
+                        out.push(tr);
                     }
-                    let time_exchange = t
-                        .time
-                        .and_then(DateTime::from_timestamp_millis)
-                        .unwrap_or_else(Utc::now);
-                    let side = if t.is_buyer == Some(true) {
-                        Side::Buy
-                    } else {
-                        Side::Sell
-                    };
-                    out.push(Trade {
-                        id: TradeId::new(t.id.map(|v| v.to_string()).unwrap_or_default()),
-                        order_id: OrderId::new(
-                            t.order_id.map(|v| v.to_string()).unwrap_or_default(),
-                        ),
-                        instrument: InstrumentNameExchange::new(
-                            t.symbol.unwrap_or_else(|| sym.clone()),
-                        ),
-                        strategy: StrategyId::new("unknown"),
-                        time_exchange,
-                        side,
-                        price,
-                        quantity,
-                        fees: AssetFees::quote_fees(parse_dec(t.commission.as_deref())),
-                    });
                 }
             }
             if ws_ok {
@@ -701,6 +700,9 @@ impl ExecutionClient for BinanceSpotClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barter_execution::order::id::{ClientOrderId, OrderId};
+    use barter_execution::order::state::InactiveOrderState;
+    use barter_execution::trade::TradeId;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -717,6 +719,7 @@ mod tests {
         rep.l = Some("0.005".into());
         rep.l_uppercase = Some("65000.5".into());
         rep.n = Some("0.01".into());
+        rep.n_uppercase = Some(Some("USDT".into()));
         rep.t_uppercase = Some(1_700_000_000_000);
 
         let trade = parse_spot_execution_report_trade(&rep).expect("should parse TRADE");
@@ -727,5 +730,24 @@ mod tests {
         assert_eq!(trade.price, dec!(65000.5));
         assert_eq!(trade.quantity, dec!(0.005));
         assert_eq!(trade.fees.fees, dec!(0.01));
+    }
+
+    #[test]
+    fn test_parse_spot_execution_report_order_terminal_states() {
+        let mut rep = ExecutionReport::default();
+        rep.s = Some("BTCUSDT".into());
+        rep.c = Some("cid-filled".into());
+        rep.x_uppercase = Some("FILLED".into());
+        rep.i = Some(1001);
+        let filled = parse_spot_execution_report_order(&rep).expect("FILLED");
+        assert!(matches!(filled.state, OrderState::Inactive(InactiveOrderState::FullyFilled)));
+        assert_eq!(filled.key.cid, ClientOrderId::new("cid-filled"));
+
+        rep.c = Some("cancel-req-id".into());
+        rep.c_uppercase = Some("cid-orig".into());
+        rep.x_uppercase = Some("CANCELED".into());
+        let canceled = parse_spot_execution_report_order(&rep).expect("CANCELED");
+        assert!(matches!(canceled.state, OrderState::Inactive(InactiveOrderState::Cancelled(_))));
+        assert_eq!(canceled.key.cid, ClientOrderId::new("cid-orig"));
     }
 }

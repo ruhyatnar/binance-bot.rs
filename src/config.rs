@@ -102,6 +102,8 @@ fn default_candle_interval() -> u64 {
     60
 }
 
+pub const KNOWN_STRATEGIES: &[&str] = &["trend_momentum", "grid", "smart_dca"];
+
 impl BotConfig {
     pub fn from_toml_str(
         raw: &str,
@@ -118,12 +120,38 @@ impl BotConfig {
         cfg.private_key_path = private_key_path.filter(|p| !p.trim().is_empty());
         cfg.private_key_passphrase = private_key_passphrase.filter(|p| !p.trim().is_empty());
 
+        if cfg.candle_interval_secs == 0 {
+            anyhow::bail!("candle_interval_secs must be > 0");
+        }
+        if cfg.scanner.min_quote_volume_usdt < Decimal::ZERO
+            || cfg.scanner.min_abs_price_change_pct < Decimal::ZERO
+        {
+            anyhow::bail!("scanner thresholds must be >= 0");
+        }
+        if cfg.risk.max_order_notional_usdt <= Decimal::ZERO
+            || cfg.risk.max_position_notional_usdt <= Decimal::ZERO
+            || cfg.risk.max_daily_drawdown_pct < Decimal::ZERO
+            || cfg.risk.futures_leverage < 1
+        {
+            anyhow::bail!("risk limits must be positive (and max_daily_drawdown_pct >= 0)");
+        }
+
         for pair in &cfg.static_pairs {
             if !pair.symbol.to_ascii_uppercase().ends_with("USDT") {
                 anyhow::bail!(
                     "unsupported static_pair '{}': only USDT-quoted pairs are supported",
                     pair.symbol
                 );
+            }
+            for s in &pair.strategies {
+                if !KNOWN_STRATEGIES.contains(&s.as_str()) {
+                    anyhow::bail!("unknown strategy '{s}' in static_pair '{}'", pair.symbol);
+                }
+            }
+        }
+        for s in &cfg.scanner.dynamic_strategies {
+            if !KNOWN_STRATEGIES.contains(&s.as_str()) {
+                anyhow::bail!("unknown strategy '{s}' in scanner.dynamic_strategies");
             }
         }
 
@@ -286,5 +314,27 @@ futures_isolated = true
             .expect("example parses");
         assert_eq!(cfg.mode, TradingMode::Mock);
         assert_eq!(cfg.static_pairs.len(), 2);
+        assert!(cfg.static_pairs.iter().all(|p| p.market == MarketKind::Spot));
+    }
+
+    #[test]
+    fn test_rejects_unknown_strategy_and_invalid_limits() {
+        let bad_strat = MOCK_TOML.replace(r#"strategies = ["grid"]"#, r#"strategies = ["typo_strat"]"#);
+        assert!(BotConfig::from_toml_str(&bad_strat, None, None, None, None, true).is_err());
+
+        let bad_dyn = MOCK_TOML.replace(
+            r#"dynamic_strategies = ["trend_momentum"]"#,
+            r#"dynamic_strategies = ["bad_dyn"]"#,
+        );
+        assert!(BotConfig::from_toml_str(&bad_dyn, None, None, None, None, true).is_err());
+
+        let zero_interval = MOCK_TOML.replace("candle_interval_secs = 60", "candle_interval_secs = 0");
+        assert!(BotConfig::from_toml_str(&zero_interval, None, None, None, None, true).is_err());
+
+        let neg_order = MOCK_TOML.replace(
+            r#"max_order_notional_usdt = "100""#,
+            r#"max_order_notional_usdt = "-5""#,
+        );
+        assert!(BotConfig::from_toml_str(&neg_order, None, None, None, None, true).is_err());
     }
 }

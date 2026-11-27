@@ -5,14 +5,14 @@ use barter_execution::{
     AccountEvent, AccountEventKind, InstrumentAccountSnapshot, UnindexedAccountEvent,
     UnindexedAccountSnapshot,
     balance::AssetBalance,
-    error::{ConnectivityError, OrderError, UnindexedClientError, UnindexedOrderError},
+    error::{ApiError, ConnectivityError, OrderError, UnindexedClientError, UnindexedOrderError},
     order::{
         Order, OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, OrderId, StrategyId},
         request::{OrderRequestCancel, UnindexedOrderResponseCancel},
-        state::{ActiveOrderState, Cancelled, Open, OrderState},
+        state::{ActiveOrderState, Cancelled, InactiveOrderState, Open, OrderState},
     },
-    trade::{Trade, TradeId},
+    trade::{AssetFees, Trade, TradeId},
 };
 use barter_instrument::{
     Side,
@@ -31,7 +31,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::warn;
+use tracing::{debug, warn};
 
 #[derive(Clone)]
 pub struct BinanceExecutionConfig {
@@ -60,16 +60,6 @@ impl std::fmt::Debug for BinanceExecutionConfig {
             .field("futures_isolated", &self.futures_isolated)
             .field("symbols", &self.symbols)
             .finish()
-    }
-}
-
-impl BinanceExecutionConfig {
-    pub fn endpoint_label(&self) -> &'static str {
-        if self.testnet {
-            "testnet"
-        } else {
-            "production"
-        }
     }
 }
 
@@ -202,15 +192,179 @@ pub fn clone_order_key(
     )
 }
 
-pub fn socket_order_err(msg: impl ToString) -> UnindexedOrderError {
-    OrderError::Connectivity(ConnectivityError::Socket(msg.to_string()))
+pub fn is_transport_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "closed",
+        "disconnect",
+        "connection",
+        "socket",
+        "broken pipe",
+        "reset by peer",
+        "not connected",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+pub fn classify_order_error(msg: impl ToString) -> UnindexedOrderError {
+    let text = msg.to_string();
+    if is_transport_error(&text) {
+        OrderError::Connectivity(ConnectivityError::Socket(text))
+    } else {
+        OrderError::Rejected(ApiError::OrderRejected(text))
+    }
+}
+
+pub fn compute_quote_fees(
+    commission: Decimal,
+    commission_asset: Option<&str>,
+    symbol: &str,
+    price: Decimal,
+) -> AssetFees<QuoteAsset> {
+    if commission <= Decimal::ZERO {
+        return AssetFees::quote_fees(Decimal::ZERO);
+    }
+    let Some(asset) = commission_asset.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AssetFees::quote_fees(commission);
+    };
+    if asset.eq_ignore_ascii_case("USDT") {
+        return AssetFees::quote_fees(commission);
+    }
+    if let Some(base) = symbol.to_uppercase().strip_suffix("USDT") {
+        if asset.eq_ignore_ascii_case(base) {
+            return AssetFees::quote_fees(commission * price);
+        }
+    }
+    debug!(symbol, commission_asset = asset, %commission, "non-USDT/non-base fee asset; recording 0 quote fee");
+    AssetFees::quote_fees(Decimal::ZERO)
+}
+
+pub fn build_open_result(
+    order_id: Option<i64>,
+    executed_qty: Option<&str>,
+    ts_ms: Option<i64>,
+    key: &OrderKey<ExchangeId, InstrumentNameExchange>,
+) -> Open {
+    let oid = OrderId::new(
+        order_id
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| key.cid.0.to_string()),
+    );
+    let filled = parse_dec(executed_qty);
+    let time = ts_ms
+        .and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    Open::new(oid, time, filled)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_order_snapshot(
+    exchange: ExchangeId,
+    symbol: Option<String>,
+    client_order_id: Option<String>,
+    orig_client_order_id: Option<String>,
+    order_id: Option<i64>,
+    side: Option<&str>,
+    order_type: Option<&str>,
+    price: Option<&str>,
+    orig_qty: Option<&str>,
+    cum_filled_qty: Option<&str>,
+    status: Option<&str>,
+    reject_reason: Option<&str>,
+    ts_ms: Option<i64>,
+) -> Option<Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>>
+{
+    let symbol = symbol?;
+    let cid_str = orig_client_order_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| client_order_id.filter(|s| !s.is_empty()))?;
+    let time = ts_ms
+        .and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    let oid = OrderId::new(order_id.map(|v| v.to_string()).unwrap_or_default());
+    let state = match status? {
+        "FILLED" => OrderState::Inactive(InactiveOrderState::FullyFilled),
+        "CANCELED" => OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled::new(oid, time))),
+        "EXPIRED" | "EXPIRED_IN_MATCH" => OrderState::Inactive(InactiveOrderState::Expired),
+        "REJECTED" => OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+            ApiError::OrderRejected(reject_reason.unwrap_or("REJECTED").to_string()),
+        ))),
+        "NEW" | "PARTIALLY_FILLED" => OrderState::Active(ActiveOrderState::Open(Open::new(
+            oid,
+            time,
+            parse_dec(cum_filled_qty),
+        ))),
+        _ => return None,
+    };
+
+    let side = match side {
+        Some("SELL") => Side::Sell,
+        _ => Side::Buy,
+    };
+    let kind = match order_type {
+        Some("LIMIT") => OrderKind::Limit,
+        _ => OrderKind::Market,
+    };
+
+    Some(Order::new(
+        OrderKey::new(
+            exchange,
+            InstrumentNameExchange::new(symbol),
+            StrategyId::new("unknown"),
+            ClientOrderId::new(cid_str),
+        ),
+        side,
+        parse_dec(price),
+        parse_dec(orig_qty),
+        kind,
+        TimeInForce::GoodUntilCancelled { post_only: false },
+        state,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_trade_row(
+    trade_id: Option<i64>,
+    order_id: Option<i64>,
+    symbol: String,
+    ts_ms: Option<i64>,
+    is_buy: bool,
+    price: Option<&str>,
+    qty: Option<&str>,
+    commission: Option<&str>,
+    commission_asset: Option<&str>,
+) -> Option<Trade<QuoteAsset, InstrumentNameExchange>> {
+    let price = parse_dec(price);
+    let quantity = parse_dec(qty);
+    if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
+        return None;
+    }
+    let time_exchange = ts_ms
+        .and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    let side = if is_buy { Side::Buy } else { Side::Sell };
+    let fees = compute_quote_fees(parse_dec(commission), commission_asset, &symbol, price);
+    Some(Trade {
+        id: TradeId::new(trade_id.map(|v| v.to_string()).unwrap_or_default()),
+        order_id: OrderId::new(order_id.map(|v| v.to_string()).unwrap_or_default()),
+        instrument: InstrumentNameExchange::new(symbol),
+        strategy: StrategyId::new("unknown"),
+        time_exchange,
+        side,
+        price,
+        quantity,
+        fees,
+    })
 }
 
 pub fn cancel_error(
     key: OrderKey<ExchangeId, InstrumentNameExchange>,
     msg: impl ToString,
 ) -> UnindexedOrderResponseCancel {
-    UnindexedOrderResponseCancel::new(key, Err(socket_order_err(msg)))
+    UnindexedOrderResponseCancel::new(key, Err(classify_order_error(msg)))
 }
 
 pub fn cancel_ok(
@@ -266,10 +420,14 @@ where
             match fetch_trades(since).await {
                 Ok(trades) => {
                     for trade in trades {
-                        if seen_trades.insert(trade.id.clone()) {
-                            if trade.time_exchange > since {
-                                since = trade.time_exchange;
-                            }
+                        if trade.time_exchange > since {
+                            since = trade.time_exchange;
+                            seen_trades.clear();
+                        }
+                        if trade.time_exchange == since && !seen_trades.insert(trade.id.clone()) {
+                            continue;
+                        }
+                        if trade.time_exchange >= since {
                             let event =
                                 AccountEvent::new(exchange, AccountEventKind::Trade(trade));
                             if tx.send(event).is_err() {
@@ -305,18 +463,72 @@ mod tests {
             futures_isolated: true,
             symbols: vec!["BTCUSDT".into()],
         };
-        let prod_cfg = BinanceExecutionConfig {
-            testnet: false,
-            ..test_cfg.clone()
-        };
-        assert_eq!(test_cfg.endpoint_label(), "testnet");
-        assert_eq!(prod_cfg.endpoint_label(), "production");
 
         let dbg = format!("{test_cfg:?}");
         assert!(!dbg.contains("secret-key-123"));
         assert!(!dbg.contains("secret-hmac-456"));
         assert!(!dbg.contains("pass-789"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_compute_quote_fees_handles_usdt_base_and_bnb() {
+        use rust_decimal_macros::dec;
+        let usdt = compute_quote_fees(dec!(0.5), Some("USDT"), "BTCUSDT", dec!(50000));
+        assert_eq!(usdt.fees, dec!(0.5));
+
+        let base = compute_quote_fees(dec!(0.001), Some("BTC"), "BTCUSDT", dec!(50000));
+        assert_eq!(base.fees, dec!(50.0));
+
+        let bnb = compute_quote_fees(dec!(0.01), Some("BNB"), "BTCUSDT", dec!(50000));
+        assert_eq!(bnb.fees, dec!(0));
+    }
+
+    #[test]
+    fn test_classify_order_error_and_parse_order_snapshot() {
+        let conn = classify_order_error("WebSocket connection closed");
+        assert!(matches!(conn, OrderError::Connectivity(_)));
+
+        let rej = classify_order_error("Filter failure: MIN_NOTIONAL");
+        assert!(matches!(rej, OrderError::Rejected(_)));
+
+        let filled = parse_order_snapshot(
+            ExchangeId::BinanceSpot,
+            Some("BTCUSDT".into()),
+            Some("cid-1".into()),
+            None,
+            Some(99),
+            Some("BUY"),
+            Some("LIMIT"),
+            Some("50000"),
+            Some("0.01"),
+            Some("0.01"),
+            Some("FILLED"),
+            None,
+            Some(1_700_000_000_000),
+        )
+        .expect("FILLED snapshot");
+        assert!(matches!(filled.state, OrderState::Inactive(InactiveOrderState::FullyFilled)));
+        assert_eq!(filled.key.cid, ClientOrderId::new("cid-1"));
+
+        let canceled = parse_order_snapshot(
+            ExchangeId::BinanceSpot,
+            Some("BTCUSDT".into()),
+            Some("cancel-cid".into()),
+            Some("orig-cid".into()),
+            Some(99),
+            Some("BUY"),
+            Some("LIMIT"),
+            Some("50000"),
+            Some("0.01"),
+            Some("0"),
+            Some("CANCELED"),
+            None,
+            Some(1_700_000_000_000),
+        )
+        .expect("CANCELED snapshot");
+        assert!(matches!(canceled.state, OrderState::Inactive(InactiveOrderState::Cancelled(_))));
+        assert_eq!(canceled.key.cid, ClientOrderId::new("orig-cid"));
     }
 
     #[test]

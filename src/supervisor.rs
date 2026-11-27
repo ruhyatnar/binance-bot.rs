@@ -10,9 +10,11 @@ use anyhow::Result;
 use barter::EngineEvent;
 use barter::engine::Engine;
 use barter::engine::clock::{EngineClock, LiveClock};
+use barter::engine::state::EngineState;
 use barter::engine::state::builder::EngineStateBuilder;
 use barter::engine::state::global::DefaultGlobalData;
 use barter::engine::state::instrument::filter::InstrumentFilter;
+use barter::engine::state::position::Position;
 use barter::engine::state::trading::TradingState;
 use barter::execution::builder::ExecutionBuilder;
 use barter::statistic::time::Daily;
@@ -22,10 +24,11 @@ use barter_execution::UnindexedAccountSnapshot;
 use barter_execution::balance::{AssetBalance, Balance};
 use barter_execution::client::ExecutionClient;
 use barter_execution::client::mock::MockExecutionConfig;
-use barter_instrument::asset::name::AssetNameExchange;
+use barter_instrument::asset::{QuoteAsset, name::AssetNameExchange};
 use barter_instrument::exchange::ExchangeId;
-use barter_instrument::instrument::kind::InstrumentKind;
+use barter_instrument::instrument::{InstrumentIndex, kind::InstrumentKind};
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{HashMap, HashSet};
@@ -55,6 +58,9 @@ impl UniverseSupervisor {
             (ExchangeId::BinanceSpot, dec!(10_000)),
             (ExchangeId::BinanceFuturesUsd, dec!(10_000)),
         ]);
+        let risk = BotRiskManager::new(config.risk.clone());
+        let mut carried_positions: HashMap<(String, MarketKind), Position<QuoteAsset, InstrumentIndex>> =
+            HashMap::new();
 
         loop {
             info!(
@@ -62,12 +68,6 @@ impl UniverseSupervisor {
                 pairs = ?universe.iter().map(|p| format!("{}:{:?}", p.symbol, p.market)).collect::<Vec<_>>(),
                 "starting trading engine session"
             );
-
-            let instruments = scanner.build_indexed_instruments(&universe).await?;
-            let symbol_filters = scanner.fetch_symbol_filters(&universe).await;
-            let market_stream =
-                crate::ws_market_stream::init_binance_ws_market_stream(&instruments, config.testnet)
-                    .await?;
 
             let spot_symbols: Vec<String> = universe
                 .iter()
@@ -80,6 +80,16 @@ impl UniverseSupervisor {
                 .map(|p| p.symbol.to_uppercase())
                 .collect();
 
+            if config.mode == TradingMode::Mock {
+                validate_mock_universe(&futures_symbols)?;
+            }
+
+            let instruments = scanner.build_indexed_instruments(&universe).await?;
+            let symbol_filters = scanner.fetch_symbol_filters(&universe).await;
+            let market_stream =
+                crate::ws_market_stream::init_binance_ws_market_stream(&instruments, config.testnet)
+                    .await?;
+
             let mut exec_builder = ExecutionBuilder::new(&instruments);
             match config.mode {
                 TradingMode::Mock => {
@@ -90,16 +100,6 @@ impl UniverseSupervisor {
                             .unwrap_or(dec!(10_000));
                         exec_builder = exec_builder.add_mock(
                             mock_config(ExchangeId::BinanceSpot, bal),
-                            LiveClock,
-                        )?;
-                    }
-                    if !futures_symbols.is_empty() {
-                        let bal = mock_usdt_balances
-                            .get(&ExchangeId::BinanceFuturesUsd)
-                            .copied()
-                            .unwrap_or(dec!(10_000));
-                        exec_builder = exec_builder.add_mock(
-                            mock_config(ExchangeId::BinanceFuturesUsd, bal),
                             LiveClock,
                         )?;
                     }
@@ -138,8 +138,16 @@ impl UniverseSupervisor {
                             ..base_cfg
                         };
                         let futures_client = BinanceFuturesClient::new(fut_cfg.clone());
-                        for sym in &futures_symbols {
-                            if let Err(err) = futures_client.configure_instrument_leverage(sym).await {
+                        let lev_results: Vec<_> = stream::iter(futures_symbols.iter().cloned())
+                            .map(|sym| {
+                                let fc = futures_client.clone();
+                                async move { (sym.clone(), fc.configure_instrument_leverage(&sym).await) }
+                            })
+                            .buffer_unordered(4)
+                            .collect()
+                            .await;
+                        for (sym, res) in lev_results {
+                            if let Err(err) = res {
                                 warn!(symbol = %sym, ?err, "failed to configure futures leverage");
                             }
                         }
@@ -158,24 +166,49 @@ impl UniverseSupervisor {
             .trading_state(TradingState::Enabled)
             .build();
 
-            for inst in state.instruments.instruments_mut(&InstrumentFilter::None) {
-                let sym = inst.instrument.name_exchange.name().to_string();
-                let market = match inst.instrument.kind {
-                    InstrumentKind::Perpetual(_) => MarketKind::Futures,
-                    _ => MarketKind::Spot,
-                };
-                for candle in scanner.fetch_recent_klines(&sym, market, candle_secs, 50).await {
+            let kline_targets: Vec<(InstrumentIndex, String, MarketKind)> = state
+                .instruments
+                .instruments(&InstrumentFilter::None)
+                .map(|inst| {
+                    let sym = inst.instrument.name_exchange.name().to_string();
+                    let market = match inst.instrument.kind {
+                        InstrumentKind::Perpetual(_) => MarketKind::Futures,
+                        _ => MarketKind::Spot,
+                    };
+                    (inst.key, sym, market)
+                })
+                .collect();
+            let warmups: Vec<_> = stream::iter(kline_targets)
+                .map(|(idx, sym, market)| {
+                    let sc = &scanner;
+                    async move {
+                        let candles = sc.fetch_recent_klines(&sym, market, candle_secs, 50).await;
+                        (idx, candles)
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+            for (idx, candles) in warmups {
+                let inst = state.instruments.instrument_index_mut(&idx);
+                for candle in candles {
                     inst.data.candles.push_candle(candle);
                 }
             }
+            restore_carried_positions(&mut state, &carried_positions);
 
             let strategy = StrategyRouter::new(
                 &universe,
                 config.risk.max_order_notional_usdt,
                 symbol_filters,
             );
-            let risk = BotRiskManager::new(config.risk.clone());
-            let engine = Engine::new(LiveClock, state, execution.execution_tx_map, strategy, risk);
+            let engine = Engine::new(
+                LiveClock,
+                state,
+                execution.execution_tx_map,
+                strategy,
+                risk.clone(),
+            );
 
             let system = SystemBuild::<_, EngineEvent<DataKind>, _>::new(
                 engine,
@@ -236,6 +269,7 @@ impl UniverseSupervisor {
                             }
                         }
                     }
+                    carried_positions = extract_carried_positions(&engine_final.state);
                     open_positions = extract_open_position_pairs(&engine_final, &universe);
                     universe = merge_universe(&config.static_pairs, &open_positions, &next_universe);
                 }
@@ -286,6 +320,54 @@ fn extract_open_position_pairs<Clock, ExTxs, Strat, Risk>(
     out
 }
 
+fn validate_mock_universe(futures_symbols: &[String]) -> Result<()> {
+    if !futures_symbols.is_empty() {
+        anyhow::bail!(
+            "mode = \"mock\" only supports Spot pairs (barter MockExchange does not support Futures/Perpetual {:?}). Remove Futures pairs or set mode = \"live\" with BINANCE_TESTNET=true.",
+            futures_symbols
+        );
+    }
+    Ok(())
+}
+
+fn extract_carried_positions(
+    state: &EngineState<DefaultGlobalData, BotInstrumentData>,
+) -> HashMap<(String, MarketKind), Position<QuoteAsset, InstrumentIndex>> {
+    let mut out = HashMap::new();
+    for inst in state.instruments.instruments(&InstrumentFilter::None) {
+        if let Some(pos) = &inst.position.current {
+            let sym = inst.instrument.name_exchange.name().to_uppercase();
+            let market = match inst.instrument.kind {
+                InstrumentKind::Perpetual(_) => MarketKind::Futures,
+                _ => MarketKind::Spot,
+            };
+            out.insert((sym, market), pos.clone());
+        }
+    }
+    out
+}
+
+fn restore_carried_positions(
+    state: &mut EngineState<DefaultGlobalData, BotInstrumentData>,
+    carried: &HashMap<(String, MarketKind), Position<QuoteAsset, InstrumentIndex>>,
+) {
+    if carried.is_empty() {
+        return;
+    }
+    for inst in state.instruments.instruments_mut(&InstrumentFilter::None) {
+        let sym = inst.instrument.name_exchange.name().to_uppercase();
+        let market = match inst.instrument.kind {
+            InstrumentKind::Perpetual(_) => MarketKind::Futures,
+            _ => MarketKind::Spot,
+        };
+        if let Some(prev) = carried.get(&(sym, market)) {
+            let mut restored = prev.clone();
+            restored.instrument = inst.key;
+            inst.position.current = Some(restored);
+        }
+    }
+}
+
 fn mock_config(exchange: ExchangeId, initial_usdt: Decimal) -> MockExecutionConfig {
     let snapshot = UnindexedAccountSnapshot::new(
         exchange,
@@ -297,4 +379,87 @@ fn mock_config(exchange: ExchangeId, initial_usdt: Decimal) -> MockExecutionConf
         Vec::new(),
     );
     MockExecutionConfig::new(exchange, snapshot, 50, dec!(0.001))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barter_execution::order::id::{OrderId, StrategyId};
+    use barter_execution::trade::{AssetFees, Trade, TradeId};
+    use barter_instrument::{
+        Side, Underlying,
+        asset::Asset,
+        index::IndexedInstruments,
+        instrument::{
+            Instrument, name::InstrumentNameExchange, name::InstrumentNameInternal,
+            quote::InstrumentQuoteAsset,
+        },
+    };
+
+    fn make_spot_instruments(syms: &[&str]) -> IndexedInstruments {
+        IndexedInstruments::new(syms.iter().map(|s| {
+            let base = s.strip_suffix("USDT").unwrap_or(s).to_lowercase();
+            Instrument::new(
+                ExchangeId::BinanceSpot,
+                InstrumentNameInternal::new(format!("binance_spot_{base}_usdt")),
+                InstrumentNameExchange::new(*s),
+                Underlying::new(Asset::new_from_exchange(base), Asset::new_from_exchange("usdt")),
+                InstrumentQuoteAsset::UnderlyingQuote,
+                InstrumentKind::Spot,
+                None,
+            )
+        }))
+    }
+
+    #[test]
+    fn test_validate_mock_universe_rejects_futures() {
+        assert!(validate_mock_universe(&[]).is_ok());
+        assert!(validate_mock_universe(&["BTCUSDT".into()]).is_err());
+    }
+
+    #[test]
+    fn test_extract_and_restore_carried_positions_remaps_index() {
+        let old_insts = make_spot_instruments(&["BTCUSDT", "ETHUSDT"]);
+        let mut old_state = EngineStateBuilder::new(&old_insts, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        old_state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex(1))
+            .position
+            .update_from_trade(&Trade {
+                id: TradeId::new("t1"),
+                order_id: OrderId::new("o1"),
+                instrument: InstrumentIndex(1),
+                strategy: StrategyId::new("test"),
+                time_exchange: Utc::now(),
+                side: Side::Buy,
+                price: dec!(3000),
+                quantity: dec!(0.5),
+                fees: AssetFees::quote_fees(dec!(0)),
+            });
+
+        let carried = extract_carried_positions(&old_state);
+        assert_eq!(carried.len(), 1);
+
+        // New universe has ETHUSDT at index 0 instead of 1
+        let new_insts = make_spot_instruments(&["ETHUSDT"]);
+        let mut new_state = EngineStateBuilder::new(&new_insts, DefaultGlobalData::default(), |_| {
+            BotInstrumentData::new(60)
+        })
+        .build();
+        restore_carried_positions(&mut new_state, &carried);
+
+        let restored = new_state
+            .instruments
+            .instrument_index(&InstrumentIndex(0))
+            .position
+            .current
+            .as_ref()
+            .expect("ETHUSDT position should be restored");
+        assert_eq!(restored.instrument, InstrumentIndex(0));
+        assert_eq!(restored.quantity_abs, dec!(0.5));
+        assert_eq!(restored.price_entry_average, dec!(3000));
+    }
 }

@@ -37,7 +37,7 @@ use std::any::Any;
 use std::str::FromStr;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 fn parse_level(price: Option<&str>, amount: Option<&str>) -> Option<Level> {
     let p = Decimal::from_str(price?).ok()?;
@@ -48,21 +48,24 @@ fn parse_level(price: Option<&str>, amount: Option<&str>) -> Option<Level> {
     Some(Level::new(p, a))
 }
 
-pub fn spot_agg_trade_to_event(
+fn build_trade_event(
+    exchange: ExchangeId,
     idx: InstrumentIndex,
-    msg: &AggTradeResponse,
+    price: Option<&str>,
+    amount: Option<&str>,
+    trade_id: Option<i64>,
+    ts_ms: Option<i64>,
+    is_maker: Option<bool>,
 ) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
-    let price: f64 = msg.p.as_deref()?.parse().ok()?;
-    let amount: f64 = msg.q.as_deref()?.parse().ok()?;
+    let price: f64 = price?.parse().ok()?;
+    let amount: f64 = amount?.parse().ok()?;
     if price <= 0.0 || amount < 0.0 {
         return None;
     }
-    let time_exchange = msg
-        .t_uppercase
-        .or(msg.e_uppercase)
+    let time_exchange = ts_ms
         .and_then(DateTime::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
-    let side = if msg.m == Some(true) {
+    let side = if is_maker == Some(true) {
         Side::Sell
     } else {
         Side::Buy
@@ -70,10 +73,10 @@ pub fn spot_agg_trade_to_event(
     Some(ReconnectEvent::Item(MarketEvent {
         time_exchange,
         time_received: Utc::now(),
-        exchange: ExchangeId::BinanceSpot,
+        exchange,
         instrument: idx,
         kind: DataKind::Trade(PublicTrade {
-            id: msg.a.map(|v| v.to_string()).unwrap_or_default(),
+            id: trade_id.map(|v| v.to_string()).unwrap_or_default(),
             price,
             amount,
             side,
@@ -81,80 +84,27 @@ pub fn spot_agg_trade_to_event(
     }))
 }
 
-pub fn spot_book_ticker_to_event(
+fn build_book_ticker_event(
+    exchange: ExchangeId,
     idx: InstrumentIndex,
-    msg: &BookTickerResponse,
+    bid_p: Option<&str>,
+    bid_q: Option<&str>,
+    ask_p: Option<&str>,
+    ask_q: Option<&str>,
+    ts_ms: Option<i64>,
 ) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
-    let best_bid = parse_level(msg.b.as_deref(), msg.b_uppercase.as_deref());
-    let best_ask = parse_level(msg.a.as_deref(), msg.a_uppercase.as_deref());
+    let best_bid = parse_level(bid_p, bid_q);
+    let best_ask = parse_level(ask_p, ask_q);
     if best_bid.is_none() && best_ask.is_none() {
         return None;
     }
-    let now = Utc::now();
-    Some(ReconnectEvent::Item(MarketEvent {
-        time_exchange: now,
-        time_received: now,
-        exchange: ExchangeId::BinanceSpot,
-        instrument: idx,
-        kind: DataKind::OrderBookL1(OrderBookL1 {
-            last_update_time: now,
-            best_bid,
-            best_ask,
-        }),
-    }))
-}
-
-pub fn futures_agg_trade_to_event(
-    idx: InstrumentIndex,
-    msg: &AggregateTradeStreamsResponse,
-) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
-    let price: f64 = msg.p.as_deref()?.parse().ok()?;
-    let amount: f64 = msg.q.as_deref()?.parse().ok()?;
-    if price <= 0.0 || amount < 0.0 {
-        return None;
-    }
-    let time_exchange = msg
-        .t_uppercase
-        .or(msg.e_uppercase)
-        .and_then(DateTime::from_timestamp_millis)
-        .unwrap_or_else(Utc::now);
-    let side = if msg.m == Some(true) {
-        Side::Sell
-    } else {
-        Side::Buy
-    };
-    Some(ReconnectEvent::Item(MarketEvent {
-        time_exchange,
-        time_received: Utc::now(),
-        exchange: ExchangeId::BinanceFuturesUsd,
-        instrument: idx,
-        kind: DataKind::Trade(PublicTrade {
-            id: msg.a.map(|v| v.to_string()).unwrap_or_default(),
-            price,
-            amount,
-            side,
-        }),
-    }))
-}
-
-pub fn futures_book_ticker_to_event(
-    idx: InstrumentIndex,
-    msg: &IndividualSymbolBookTickerStreamsResponse,
-) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
-    let best_bid = parse_level(msg.b.as_deref(), msg.b_uppercase.as_deref());
-    let best_ask = parse_level(msg.a.as_deref(), msg.a_uppercase.as_deref());
-    if best_bid.is_none() && best_ask.is_none() {
-        return None;
-    }
-    let time_exchange = msg
-        .t_uppercase
-        .or(msg.e_uppercase)
+    let time_exchange = ts_ms
         .and_then(DateTime::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
     Some(ReconnectEvent::Item(MarketEvent {
         time_exchange,
         time_received: Utc::now(),
-        exchange: ExchangeId::BinanceFuturesUsd,
+        exchange,
         instrument: idx,
         kind: DataKind::OrderBookL1(OrderBookL1 {
             last_update_time: time_exchange,
@@ -162,6 +112,206 @@ pub fn futures_book_ticker_to_event(
             best_ask,
         }),
     }))
+}
+
+pub fn spot_agg_trade_to_event(
+    idx: InstrumentIndex,
+    msg: &AggTradeResponse,
+) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
+    build_trade_event(
+        ExchangeId::BinanceSpot,
+        idx,
+        msg.p.as_deref(),
+        msg.q.as_deref(),
+        msg.a,
+        msg.t_uppercase.or(msg.e_uppercase),
+        msg.m,
+    )
+}
+
+pub fn spot_book_ticker_to_event(
+    idx: InstrumentIndex,
+    msg: &BookTickerResponse,
+) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
+    build_book_ticker_event(
+        ExchangeId::BinanceSpot,
+        idx,
+        msg.b.as_deref(),
+        msg.b_uppercase.as_deref(),
+        msg.a.as_deref(),
+        msg.a_uppercase.as_deref(),
+        None,
+    )
+}
+
+pub fn futures_agg_trade_to_event(
+    idx: InstrumentIndex,
+    msg: &AggregateTradeStreamsResponse,
+) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
+    build_trade_event(
+        ExchangeId::BinanceFuturesUsd,
+        idx,
+        msg.p.as_deref(),
+        msg.q.as_deref(),
+        msg.a,
+        msg.t_uppercase.or(msg.e_uppercase),
+        msg.m,
+    )
+}
+
+pub fn futures_book_ticker_to_event(
+    idx: InstrumentIndex,
+    msg: &IndividualSymbolBookTickerStreamsResponse,
+) -> Option<MarketStreamEvent<InstrumentIndex, DataKind>> {
+    build_book_ticker_event(
+        ExchangeId::BinanceFuturesUsd,
+        idx,
+        msg.b.as_deref(),
+        msg.b_uppercase.as_deref(),
+        msg.a.as_deref(),
+        msg.a_uppercase.as_deref(),
+        msg.t_uppercase.or(msg.e_uppercase),
+    )
+}
+
+async fn subscribe_spot_streams(
+    spot_pairs: &[(InstrumentIndex, String)],
+    testnet: bool,
+    tx: &mpsc::UnboundedSender<MarketStreamEvent<InstrumentIndex, DataKind>>,
+    sub_id: &mut u32,
+) -> Result<(SpotWsStreamsClient, Vec<Box<dyn Any + Send>>)> {
+    let conf = ConfigurationWebsocketStreams::builder().build()?;
+    let handle = if testnet {
+        SpotWsStreams::testnet(conf)
+    } else {
+        SpotWsStreams::production(conf)
+    };
+    let streams: Vec<String> = spot_pairs
+        .iter()
+        .flat_map(|(_, s)| {
+            let l = s.to_lowercase();
+            [format!("{l}@aggTrade"), format!("{l}@bookTicker")]
+        })
+        .collect();
+    let client = handle
+        .connect_with_config(WebsocketStreamsConnectConfig { streams, mode: None })
+        .await?;
+    let mut keep_streams: Vec<Box<dyn Any + Send>> = Vec::new();
+    for (i, (idx, sym)) in spot_pairs.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        }
+        let lower = sym.to_lowercase();
+        let id_t = {
+            let id = *sub_id;
+            *sub_id += 1;
+            id.to_string()
+        };
+        let trade_stream = client
+            .agg_trade(AggTradeParams::builder(lower.clone()).id(id_t).build()?)
+            .await?;
+        let tx_t = tx.clone();
+        let idx_t = *idx;
+        trade_stream.on_message(move |msg| {
+            if let Some(ev) = spot_agg_trade_to_event(idx_t, &msg) {
+                let _ = tx_t.send(ev);
+            }
+        });
+        keep_streams.push(Box::new(trade_stream));
+
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        let id_b = {
+            let id = *sub_id;
+            *sub_id += 1;
+            id.to_string()
+        };
+        let book_stream = client
+            .book_ticker(BookTickerParams::builder(lower).id(id_b).build()?)
+            .await?;
+        let tx_b = tx.clone();
+        let idx_b = *idx;
+        book_stream.on_message(move |msg| {
+            if let Some(ev) = spot_book_ticker_to_event(idx_b, &msg) {
+                let _ = tx_b.send(ev);
+            }
+        });
+        keep_streams.push(Box::new(book_stream));
+    }
+    Ok((client, keep_streams))
+}
+
+async fn subscribe_futures_streams(
+    futures_pairs: &[(InstrumentIndex, String)],
+    testnet: bool,
+    tx: &mpsc::UnboundedSender<MarketStreamEvent<InstrumentIndex, DataKind>>,
+    sub_id: &mut u32,
+) -> Result<(FuturesWsStreams, Vec<Box<dyn Any + Send>>)> {
+    let conf = ConfigurationWebsocketStreams::builder().build()?;
+    let handle = if testnet {
+        DerivativesTradingUsdsFuturesWsStreams::testnet(conf)
+    } else {
+        DerivativesTradingUsdsFuturesWsStreams::production(conf)
+    };
+    let streams: Vec<String> = futures_pairs
+        .iter()
+        .flat_map(|(_, s)| {
+            let l = s.to_lowercase();
+            [format!("{l}@aggTrade"), format!("{l}@bookTicker")]
+        })
+        .collect();
+    let client = handle
+        .connect_with_config(WebsocketStreamsConnectConfig { streams, mode: None })
+        .await?;
+    let mut keep_streams: Vec<Box<dyn Any + Send>> = Vec::new();
+    for (i, (idx, sym)) in futures_pairs.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        }
+        let lower = sym.to_lowercase();
+        let id_t = {
+            let id = *sub_id;
+            *sub_id += 1;
+            id.to_string()
+        };
+        let trade_stream = client
+            .aggregate_trade_streams(
+                AggregateTradeStreamsParams::builder(lower.clone())
+                    .id(id_t)
+                    .build()?,
+            )
+            .await?;
+        let tx_t = tx.clone();
+        let idx_t = *idx;
+        trade_stream.on_message(move |msg| {
+            if let Some(ev) = futures_agg_trade_to_event(idx_t, &msg) {
+                let _ = tx_t.send(ev);
+            }
+        });
+        keep_streams.push(Box::new(trade_stream));
+
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        let id_b = {
+            let id = *sub_id;
+            *sub_id += 1;
+            id.to_string()
+        };
+        let book_stream = client
+            .individual_symbol_book_ticker_streams(
+                IndividualSymbolBookTickerStreamsParams::builder(lower)
+                    .id(id_b)
+                    .build()?,
+            )
+            .await?;
+        let tx_b = tx.clone();
+        let idx_b = *idx;
+        book_stream.on_message(move |msg| {
+            if let Some(ev) = futures_book_ticker_to_event(idx_b, &msg) {
+                let _ = tx_b.send(ev);
+            }
+        });
+        keep_streams.push(Box::new(book_stream));
+    }
+    Ok((client, keep_streams))
 }
 
 pub async fn init_binance_ws_market_stream(
@@ -181,138 +331,19 @@ pub async fn init_binance_ws_market_stream(
     }
 
     let (tx, rx) = mpsc::unbounded_channel();
-    let mut keep_streams: Vec<Box<dyn Any + Send>> = Vec::new();
-    let mut spot_client_opt: Option<SpotWsStreamsClient> = None;
-    let mut futures_client_opt: Option<FuturesWsStreams> = None;
-
     let mut sub_id: u32 = 1;
-    let mut next_sub_id = || {
-        let id = sub_id;
-        sub_id += 1;
-        id.to_string()
+
+    let mut spot_state = if !spot_pairs.is_empty() {
+        Some(subscribe_spot_streams(&spot_pairs, testnet, &tx, &mut sub_id).await?)
+    } else {
+        None
     };
 
-    if !spot_pairs.is_empty() {
-        let conf = ConfigurationWebsocketStreams::builder().build()?;
-        let handle = if testnet {
-            SpotWsStreams::testnet(conf)
-        } else {
-            SpotWsStreams::production(conf)
-        };
-        let streams: Vec<String> = spot_pairs
-            .iter()
-            .flat_map(|(_, s)| {
-                let l = s.to_lowercase();
-                [format!("{l}@aggTrade"), format!("{l}@bookTicker")]
-            })
-            .collect();
-        let client = handle
-            .connect_with_config(WebsocketStreamsConnectConfig {
-                streams,
-                mode: None,
-            })
-            .await?;
-        for (i, (idx, sym)) in spot_pairs.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-            }
-            let lower = sym.to_lowercase();
-            let trade_stream = client
-                .agg_trade(
-                    AggTradeParams::builder(lower.clone())
-                        .id(next_sub_id())
-                        .build()?,
-                )
-                .await?;
-            let tx_t = tx.clone();
-            let idx_t = *idx;
-            trade_stream.on_message(move |msg| {
-                if let Some(ev) = spot_agg_trade_to_event(idx_t, &msg) {
-                    let _ = tx_t.send(ev);
-                }
-            });
-            keep_streams.push(Box::new(trade_stream));
-
-            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-            let book_stream = client
-                .book_ticker(
-                    BookTickerParams::builder(lower)
-                        .id(next_sub_id())
-                        .build()?,
-                )
-                .await?;
-            let tx_b = tx.clone();
-            let idx_b = *idx;
-            book_stream.on_message(move |msg| {
-                if let Some(ev) = spot_book_ticker_to_event(idx_b, &msg) {
-                    let _ = tx_b.send(ev);
-                }
-            });
-            keep_streams.push(Box::new(book_stream));
-        }
-        spot_client_opt = Some(client);
-    }
-
-    if !futures_pairs.is_empty() {
-        let conf = ConfigurationWebsocketStreams::builder().build()?;
-        let handle = if testnet {
-            DerivativesTradingUsdsFuturesWsStreams::testnet(conf)
-        } else {
-            DerivativesTradingUsdsFuturesWsStreams::production(conf)
-        };
-        let streams: Vec<String> = futures_pairs
-            .iter()
-            .flat_map(|(_, s)| {
-                let l = s.to_lowercase();
-                [format!("{l}@aggTrade"), format!("{l}@bookTicker")]
-            })
-            .collect();
-        let client = handle
-            .connect_with_config(WebsocketStreamsConnectConfig {
-                streams,
-                mode: None,
-            })
-            .await?;
-        for (i, (idx, sym)) in futures_pairs.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-            }
-            let lower = sym.to_lowercase();
-            let trade_stream = client
-                .aggregate_trade_streams(
-                    AggregateTradeStreamsParams::builder(lower.clone())
-                        .id(next_sub_id())
-                        .build()?,
-                )
-                .await?;
-            let tx_t = tx.clone();
-            let idx_t = *idx;
-            trade_stream.on_message(move |msg| {
-                if let Some(ev) = futures_agg_trade_to_event(idx_t, &msg) {
-                    let _ = tx_t.send(ev);
-                }
-            });
-            keep_streams.push(Box::new(trade_stream));
-
-            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-            let book_stream = client
-                .individual_symbol_book_ticker_streams(
-                    IndividualSymbolBookTickerStreamsParams::builder(lower)
-                        .id(next_sub_id())
-                        .build()?,
-                )
-                .await?;
-            let tx_b = tx.clone();
-            let idx_b = *idx;
-            book_stream.on_message(move |msg| {
-                if let Some(ev) = futures_book_ticker_to_event(idx_b, &msg) {
-                    let _ = tx_b.send(ev);
-                }
-            });
-            keep_streams.push(Box::new(book_stream));
-        }
-        futures_client_opt = Some(client);
-    }
+    let mut futures_state = if !futures_pairs.is_empty() {
+        Some(subscribe_futures_streams(&futures_pairs, testnet, &tx, &mut sub_id).await?)
+    } else {
+        None
+    };
 
     info!(
         spot_pairs = ?spot_pairs.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
@@ -322,12 +353,64 @@ pub async fn init_binance_ws_market_stream(
     );
 
     tokio::spawn(async move {
-        let _keep_streams = keep_streams;
-        tx.closed().await;
-        if let Some(c) = spot_client_opt {
+        let mut health = tokio::time::interval(std::time::Duration::from_secs(5));
+        health.tick().await;
+        let mut spot_backoff = 2u64;
+        let mut futures_backoff = 2u64;
+
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = health.tick() => {
+                    if let Some((client, _)) = spot_state.as_ref() {
+                        if !client.is_connected().await {
+                            warn!("Spot WS market stream disconnected, reconnecting...");
+                            let _ = tx.send(ReconnectEvent::Reconnecting(ExchangeId::BinanceSpot));
+                            if let Some((old_c, _)) = spot_state.take() {
+                                let _ = old_c.disconnect().await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(spot_backoff)).await;
+                            match subscribe_spot_streams(&spot_pairs, testnet, &tx, &mut sub_id).await {
+                                Ok(next) => {
+                                    spot_state = Some(next);
+                                    spot_backoff = 2;
+                                    info!("Spot WS market stream reconnected");
+                                }
+                                Err(err) => {
+                                    warn!(?err, "Spot WS market stream reconnect failed");
+                                    spot_backoff = (spot_backoff * 2).min(30);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((client, _)) = futures_state.as_ref() {
+                        if !client.is_connected().await {
+                            warn!("Futures WS market stream disconnected, reconnecting...");
+                            let _ = tx.send(ReconnectEvent::Reconnecting(ExchangeId::BinanceFuturesUsd));
+                            if let Some((old_c, _)) = futures_state.take() {
+                                let _ = old_c.disconnect().await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(futures_backoff)).await;
+                            match subscribe_futures_streams(&futures_pairs, testnet, &tx, &mut sub_id).await {
+                                Ok(next) => {
+                                    futures_state = Some(next);
+                                    futures_backoff = 2;
+                                    info!("Futures WS market stream reconnected");
+                                }
+                                Err(err) => {
+                                    warn!(?err, "Futures WS market stream reconnect failed");
+                                    futures_backoff = (futures_backoff * 2).min(30);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((c, _)) = spot_state {
             let _ = c.disconnect().await;
         }
-        if let Some(c) = futures_client_opt {
+        if let Some((c, _)) = futures_state {
             let _ = c.disconnect().await;
         }
         debug!("Binance WS watchlist market streams disconnected");
@@ -392,6 +475,55 @@ mod tests {
                 }
                 other => panic!("unexpected DataKind: {other:?}"),
             },
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_futures_agg_trade_and_book_ticker_to_event() {
+        let idx = InstrumentIndex(2);
+        let trade_msg = AggregateTradeStreamsResponse {
+            s: Some("ETHUSDT".into()),
+            a: Some(555),
+            p: Some("3200.25".into()),
+            q: Some("1.5".into()),
+            t_uppercase: Some(1_700_000_000_000),
+            m: Some(false),
+            ..Default::default()
+        };
+        let ev_t = futures_agg_trade_to_event(idx, &trade_msg).expect("futures aggTrade");
+        match ev_t {
+            ReconnectEvent::Item(m) => {
+                assert_eq!(m.exchange, ExchangeId::BinanceFuturesUsd);
+                match m.kind {
+                    DataKind::Trade(t) => assert_eq!(t.side, Side::Buy),
+                    other => panic!("unexpected DataKind: {other:?}"),
+                }
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let book_msg = IndividualSymbolBookTickerStreamsResponse {
+            s: Some("ETHUSDT".into()),
+            b: Some("3200.10".into()),
+            b_uppercase: Some("5.0".into()),
+            a: Some("3200.20".into()),
+            a_uppercase: Some("4.0".into()),
+            t_uppercase: Some(1_700_000_000_100),
+            ..Default::default()
+        };
+        let ev_b = futures_book_ticker_to_event(idx, &book_msg).expect("futures bookTicker");
+        match ev_b {
+            ReconnectEvent::Item(m) => {
+                assert_eq!(m.exchange, ExchangeId::BinanceFuturesUsd);
+                match m.kind {
+                    DataKind::OrderBookL1(l1) => {
+                        assert_eq!(l1.best_bid.unwrap().price, dec!(3200.10));
+                        assert_eq!(l1.best_ask.unwrap().price, dec!(3200.20));
+                    }
+                    other => panic!("unexpected DataKind: {other:?}"),
+                }
+            }
             other => panic!("unexpected event: {other:?}"),
         }
     }

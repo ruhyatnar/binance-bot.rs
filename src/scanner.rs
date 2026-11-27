@@ -247,19 +247,13 @@ impl BinanceScanner {
                     if let Ok(spot_ws::Ticker24hrResponse::Ticker24hrResponse2(body)) = resp.data()
                     {
                         for item in body.result.unwrap_or_default() {
-                            if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                                (item.symbol, item.quote_volume, item.price_change_percent)
-                            {
-                                if let (Ok(vol), Ok(chg)) =
-                                    (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
-                                {
-                                    tickers.push(TickerSummary {
-                                        symbol: sym,
-                                        market: MarketKind::Spot,
-                                        quote_volume_usdt: vol,
-                                        price_change_pct: chg,
-                                    });
-                                }
+                            if let Some(t) = parse_ticker_item(
+                                item.symbol,
+                                item.quote_volume,
+                                item.price_change_percent,
+                                MarketKind::Spot,
+                            ) {
+                                tickers.push(t);
                             }
                         }
                         ws_loaded = true;
@@ -279,19 +273,13 @@ impl BinanceScanner {
                     Ok(resp) => match resp.data().await {
                         Ok(Ticker24hrResponse::Ticker24hrResponse2(items)) => {
                             for item in items {
-                                if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                                    (item.symbol, item.quote_volume, item.price_change_percent)
-                                {
-                                    if let (Ok(vol), Ok(chg)) =
-                                        (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
-                                    {
-                                        tickers.push(TickerSummary {
-                                            symbol: sym,
-                                            market: MarketKind::Spot,
-                                            quote_volume_usdt: vol,
-                                            price_change_pct: chg,
-                                        });
-                                    }
+                                if let Some(t) = parse_ticker_item(
+                                    item.symbol,
+                                    item.quote_volume,
+                                    item.price_change_percent,
+                                    MarketKind::Spot,
+                                ) {
+                                    tickers.push(t);
                                 }
                             }
                         }
@@ -332,19 +320,13 @@ impl BinanceScanner {
                             ),
                         ) => {
                             for item in items {
-                                if let (Some(sym), Some(vol_s), Some(chg_s)) =
-                                    (item.symbol, item.quote_volume, item.price_change_percent)
-                                {
-                                    if let (Ok(vol), Ok(chg)) =
-                                        (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s))
-                                    {
-                                        tickers.push(TickerSummary {
-                                            symbol: sym,
-                                            market: MarketKind::Futures,
-                                            quote_volume_usdt: vol,
-                                            price_change_pct: chg,
-                                        });
-                                    }
+                                if let Some(t) = parse_ticker_item(
+                                    item.symbol,
+                                    item.quote_volume,
+                                    item.price_change_percent,
+                                    MarketKind::Futures,
+                                ) {
+                                    tickers.push(t);
                                 }
                             }
                         }
@@ -755,6 +737,37 @@ impl BinanceScanner {
     }
 }
 
+fn parse_ticker_item(
+    symbol: Option<String>,
+    quote_volume: Option<String>,
+    price_change_pct: Option<String>,
+    market: MarketKind,
+) -> Option<TickerSummary> {
+    let (Some(sym), Some(vol_s), Some(chg_s)) = (symbol, quote_volume, price_change_pct) else {
+        return None;
+    };
+    let (Ok(vol), Ok(chg)) = (Decimal::from_str(&vol_s), Decimal::from_str(&chg_s)) else {
+        return None;
+    };
+    Some(TickerSummary {
+        symbol: sym,
+        market,
+        quote_volume_usdt: vol,
+        price_change_pct: chg,
+    })
+}
+
+fn build_candle(open_ms: i64, o: &str, h: &str, l: &str, c: &str, v: &str) -> Option<Candle> {
+    Some(Candle {
+        open_time: DateTime::from_timestamp_millis(open_ms)?,
+        open: Decimal::from_str(o).ok()?,
+        high: Decimal::from_str(h).ok()?,
+        low: Decimal::from_str(l).ok()?,
+        close: Decimal::from_str(c).ok()?,
+        volume: Decimal::from_str(v).ok()?,
+    })
+}
+
 fn parse_futures_ws_tickers(
     items: &[futures_ws_streams::AllMarketTickersStreamsResponseInner],
 ) -> Vec<TickerSummary> {
@@ -763,85 +776,49 @@ fn parse_futures_ws_tickers(
         if item.st.unwrap_or(1) != 1 {
             continue;
         }
-        if let (Some(sym), Some(vol_s), Some(chg_s)) = (
-            item.s.as_deref(),
-            item.q.as_deref(),
-            item.p_uppercase.as_deref(),
+        if let Some(t) = parse_ticker_item(
+            item.s.clone(),
+            item.q.clone(),
+            item.p_uppercase.clone(),
+            MarketKind::Futures,
         ) {
-            if let (Ok(vol), Ok(chg)) = (Decimal::from_str(vol_s), Decimal::from_str(chg_s)) {
-                out.push(TickerSummary {
-                    symbol: sym.to_string(),
-                    market: MarketKind::Futures,
-                    quote_volume_usdt: vol,
-                    price_change_pct: chg,
-                });
-            }
+            out.push(t);
         }
     }
     out
 }
 
 fn parse_spot_kline(row: &[KlinesItemInner]) -> Option<Candle> {
-    let open_ms = match row.first()? {
-        KlinesItemInner::Integer(ms) => *ms,
-        _ => return None,
+    let KlinesItemInner::Integer(open_ms) = row.first()? else {
+        return None;
     };
-    let dec_at = |idx: usize| -> Option<Decimal> {
-        match row.get(idx)? {
-            KlinesItemInner::String(s) => Decimal::from_str(s).ok(),
-            _ => None,
-        }
+    let s = |idx: usize| match row.get(idx)? {
+        KlinesItemInner::String(v) => Some(v.as_str()),
+        _ => None,
     };
-    Some(Candle {
-        open_time: DateTime::from_timestamp_millis(open_ms)?,
-        open: dec_at(1)?,
-        high: dec_at(2)?,
-        low: dec_at(3)?,
-        close: dec_at(4)?,
-        volume: dec_at(5)?,
-    })
+    build_candle(*open_ms, s(1)?, s(2)?, s(3)?, s(4)?, s(5)?)
 }
 
 fn parse_spot_ws_kline(row: &[spot_ws::KlinesResponseResultInnerInner]) -> Option<Candle> {
-    let open_ms = match row.first()? {
-        spot_ws::KlinesResponseResultInnerInner::Integer(ms) => *ms,
-        _ => return None,
+    let spot_ws::KlinesResponseResultInnerInner::Integer(open_ms) = row.first()? else {
+        return None;
     };
-    let dec_at = |idx: usize| -> Option<Decimal> {
-        match row.get(idx)? {
-            spot_ws::KlinesResponseResultInnerInner::String(s) => Decimal::from_str(s).ok(),
-            _ => None,
-        }
+    let s = |idx: usize| match row.get(idx)? {
+        spot_ws::KlinesResponseResultInnerInner::String(v) => Some(v.as_str()),
+        _ => None,
     };
-    Some(Candle {
-        open_time: DateTime::from_timestamp_millis(open_ms)?,
-        open: dec_at(1)?,
-        high: dec_at(2)?,
-        low: dec_at(3)?,
-        close: dec_at(4)?,
-        volume: dec_at(5)?,
-    })
+    build_candle(*open_ms, s(1)?, s(2)?, s(3)?, s(4)?, s(5)?)
 }
 
 fn parse_futures_kline(row: &[KlineCandlestickDataItemInner]) -> Option<Candle> {
-    let open_ms = match row.first()? {
-        KlineCandlestickDataItemInner::Integer(ms) => *ms,
-        _ => return None,
+    let KlineCandlestickDataItemInner::Integer(open_ms) = row.first()? else {
+        return None;
     };
-    let dec_at = |idx: usize| -> Option<Decimal> {
-        match row.get(idx)? {
-            KlineCandlestickDataItemInner::String(s) => Decimal::from_str(s).ok(),
-            _ => None,
-        }
+    let s = |idx: usize| match row.get(idx)? {
+        KlineCandlestickDataItemInner::String(v) => Some(v.as_str()),
+        _ => None,
     };
-    Some(Candle {
-        open_time: DateTime::from_timestamp_millis(open_ms)?,
-        open: dec_at(1)?,
-        high: dec_at(2)?,
-        low: dec_at(3)?,
-        close: dec_at(4)?,
-        volume: dec_at(5)?,
-    })
+    build_candle(*open_ms, s(1)?, s(2)?, s(3)?, s(4)?, s(5)?)
 }
 
 #[cfg(test)]

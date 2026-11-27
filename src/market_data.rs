@@ -24,11 +24,26 @@ pub struct Candle {
     pub volume: Decimal,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CandleAggregator {
     interval_secs: u64,
     max_candles: usize,
     candles: VecDeque<Candle>,
+    version: u64,
+    indicator_cache: std::sync::Mutex<(u64, Vec<(u8, usize, Option<Decimal>)>)>,
+}
+
+impl Clone for CandleAggregator {
+    fn clone(&self) -> Self {
+        let cached = self.indicator_cache.lock().unwrap().clone();
+        Self {
+            interval_secs: self.interval_secs,
+            max_candles: self.max_candles,
+            candles: self.candles.clone(),
+            version: self.version,
+            indicator_cache: std::sync::Mutex::new(cached),
+        }
+    }
 }
 
 impl CandleAggregator {
@@ -37,6 +52,8 @@ impl CandleAggregator {
             interval_secs: interval_secs.max(1),
             max_candles: max_candles.max(1),
             candles: VecDeque::new(),
+            version: 0,
+            indicator_cache: std::sync::Mutex::new((0, Vec::new())),
         }
     }
 
@@ -58,6 +75,7 @@ impl CandleAggregator {
                 }
                 last.close = price;
                 last.volume += amount;
+                self.version += 1;
             }
             Some(last) if open_time < last.open_time => {
                 // Ignore out-of-order stale trade
@@ -74,6 +92,7 @@ impl CandleAggregator {
                     close: price,
                     volume: amount,
                 });
+                self.version += 1;
             }
         }
     }
@@ -92,76 +111,105 @@ impl CandleAggregator {
             self.candles.pop_front();
         }
         self.candles.push_back(candle);
+        self.version += 1;
     }
 
     pub fn last_price(&self) -> Option<Decimal> {
         self.candles.back().map(|c| c.close)
     }
 
-    pub fn ema(&self, period: usize) -> Option<Decimal> {
-        if period == 0 || self.candles.len() < period {
-            return None;
+    fn cached_or_compute(
+        &self,
+        kind: u8,
+        period: usize,
+        compute: impl FnOnce() -> Option<Decimal>,
+    ) -> Option<Decimal> {
+        {
+            let guard = self.indicator_cache.lock().unwrap();
+            if guard.0 == self.version {
+                if let Some((_, _, val)) = guard.1.iter().find(|(k, p, _)| *k == kind && *p == period) {
+                    return *val;
+                }
+            }
         }
-        let k = Decimal::TWO / Decimal::from(period + 1);
-        let one_minus_k = Decimal::ONE - k;
+        let val = compute();
+        let mut guard = self.indicator_cache.lock().unwrap();
+        if guard.0 != self.version {
+            guard.0 = self.version;
+            guard.1.clear();
+        }
+        guard.1.push((kind, period, val));
+        val
+    }
 
-        let mut iter = self.candles.iter();
-        let mut sum = Decimal::ZERO;
-        for _ in 0..period {
-            sum += iter.next()?.close;
-        }
-        let mut ema = sum / Decimal::from(period);
-        for candle in iter {
-            ema = candle.close * k + ema * one_minus_k;
-        }
-        Some(ema)
+    pub fn ema(&self, period: usize) -> Option<Decimal> {
+        self.cached_or_compute(0, period, || {
+            if period == 0 || self.candles.len() < period {
+                return None;
+            }
+            let k = Decimal::TWO / Decimal::from(period + 1);
+            let one_minus_k = Decimal::ONE - k;
+
+            let mut iter = self.candles.iter();
+            let mut sum = Decimal::ZERO;
+            for _ in 0..period {
+                sum += iter.next()?.close;
+            }
+            let mut ema = sum / Decimal::from(period);
+            for candle in iter {
+                ema = candle.close * k + ema * one_minus_k;
+            }
+            Some(ema)
+        })
     }
 
     pub fn rsi(&self, period: usize) -> Option<Decimal> {
-        if period == 0 || self.candles.len() <= period {
-            return None;
-        }
-        let mut iter = self.candles.iter();
-        let mut prev = iter.next()?.close;
-        let mut avg_gain = Decimal::ZERO;
-        let mut avg_loss = Decimal::ZERO;
-
-        for _ in 0..period {
-            let curr = iter.next()?.close;
-            let diff = curr - prev;
-            if diff > Decimal::ZERO {
-                avg_gain += diff;
-            } else {
-                avg_loss += -diff;
+        self.cached_or_compute(1, period, || {
+            if period == 0 || self.candles.len() <= period {
+                return None;
             }
-            prev = curr;
-        }
-        let p = Decimal::from(period);
-        avg_gain /= p;
-        avg_loss /= p;
+            let mut iter = self.candles.iter();
+            let mut prev = iter.next()?.close;
+            let mut avg_gain = Decimal::ZERO;
+            let mut avg_loss = Decimal::ZERO;
 
-        let p_minus_1 = Decimal::from(period - 1);
-        for candle in iter {
-            let diff = candle.close - prev;
-            let (gain, loss) = if diff > Decimal::ZERO {
-                (diff, Decimal::ZERO)
-            } else {
-                (Decimal::ZERO, -diff)
-            };
-            avg_gain = (avg_gain * p_minus_1 + gain) / p;
-            avg_loss = (avg_loss * p_minus_1 + loss) / p;
-            prev = candle.close;
-        }
+            for _ in 0..period {
+                let curr = iter.next()?.close;
+                let diff = curr - prev;
+                if diff > Decimal::ZERO {
+                    avg_gain += diff;
+                } else {
+                    avg_loss += -diff;
+                }
+                prev = curr;
+            }
+            let p = Decimal::from(period);
+            avg_gain /= p;
+            avg_loss /= p;
 
-        if avg_loss.is_zero() {
-            return Some(if avg_gain.is_zero() {
-                Decimal::from(50)
-            } else {
-                Decimal::from(100)
-            });
-        }
-        let rs = avg_gain / avg_loss;
-        Some(Decimal::from(100) - (Decimal::from(100) / (Decimal::ONE + rs)))
+            let p_minus_1 = Decimal::from(period - 1);
+            for candle in iter {
+                let diff = candle.close - prev;
+                let (gain, loss) = if diff > Decimal::ZERO {
+                    (diff, Decimal::ZERO)
+                } else {
+                    (Decimal::ZERO, -diff)
+                };
+                avg_gain = (avg_gain * p_minus_1 + gain) / p;
+                avg_loss = (avg_loss * p_minus_1 + loss) / p;
+                prev = candle.close;
+            }
+
+            if avg_loss.is_zero() {
+                return Some(if avg_gain.is_zero() {
+                    Decimal::from(50)
+                } else {
+                    Decimal::from(100)
+                });
+            }
+            let rs = avg_gain / avg_loss;
+            Some(Decimal::from(100) - (Decimal::from(100) / (Decimal::ONE + rs)))
+        })
     }
 }
 
@@ -288,5 +336,11 @@ mod tests {
         let rsi = agg.rsi(14).expect("rsi should be Some after warmup");
         assert!(ema > dec!(100));
         assert!(rsi >= dec!(0) && rsi <= dec!(100));
+
+        // Cached calls return identical values and invalidate on new trade
+        assert_eq!(agg.ema(9), Some(ema));
+        assert_eq!(agg.rsi(14), Some(rsi));
+        agg.update(base + chrono::Duration::seconds(25 * 60), dec!(200), dec!(1));
+        assert_ne!(agg.ema(9), Some(ema));
     }
 }

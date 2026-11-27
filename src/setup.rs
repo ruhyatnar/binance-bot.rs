@@ -77,7 +77,27 @@ pub async fn run_setup_wizard() -> Result<()> {
     let testnet_raw = prompt("Use Testnet? [Y/n]: ")?;
     let testnet = !matches!(testnet_raw.to_ascii_lowercase().as_str(), "n" | "no");
 
-    let env_content = format!(
+    let existing_futures_lines: Vec<String> = if Path::new(".env").exists() {
+        let overwrite = prompt("Existing .env found. Overwrite? [y/N]: ")?;
+        if !matches!(overwrite.to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Kept existing .env unchanged.");
+            return Ok(());
+        }
+        std::fs::read_to_string(".env")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                t.starts_with("BINANCE_FUTURES_API_KEY=")
+                    || t.starts_with("BINANCE_FUTURES_API_SECRET=")
+            })
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut env_content = format!(
         "BINANCE_API_KEY={api_key}\n\
          BINANCE_API_SECRET=\n\
          BINANCE_PRIVATE_KEY_PATH={key_path}\n\
@@ -85,8 +105,17 @@ pub async fn run_setup_wizard() -> Result<()> {
          BINANCE_TESTNET={testnet}\n\
          RUST_LOG=info,binance_bot=debug\n"
     );
+    for line in existing_futures_lines {
+        env_content.push_str(&line);
+        env_content.push('\n');
+    }
     std::fs::write(".env", env_content)?;
-    println!("Wrote .env (git-ignored).");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(".env", std::fs::Permissions::from_mode(0o600))?;
+    }
+    println!("Wrote .env (git-ignored, mode 0600).");
 
     if !api_key.is_empty() {
         println!("Testing Spot {} authentication...", if testnet { "Testnet" } else { "Production" });
