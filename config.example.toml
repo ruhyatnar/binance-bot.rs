@@ -1,0 +1,29 @@
+mode = "mock"
+candle_interval_secs = 60
+
+[[static_pairs]]
+symbol = "BTCUSDT"
+market = "spot"
+strategies = ["grid", "smart_dca"]
+
+[[static_pairs]]
+symbol = "ETHUSDT"
+market = "futures"
+strategies = ["trend_momentum"]
+
+[scanner]
+enabled = true
+interval_secs = 300
+min_quote_volume_usdt = "5000000"
+min_abs_price_change_pct = "2.5"
+max_dynamic_pairs = 5
+markets = ["spot", "futures"]
+dynamic_strategies = ["trend_momentum"]
+
+[risk]
+max_order_notional_usdt = "100"
+max_position_notional_usdt = "500"
+max_open_positions = 5
+max_daily_drawdown_pct = "5.0"
+futures_leverage = 3
+futures_isolated = true
