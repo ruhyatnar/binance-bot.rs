@@ -6,3 +6,5 @@ config.toml
 vendors/
 .codegraph/
 graphify-out/
+
+.worktrees/
